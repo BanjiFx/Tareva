@@ -28,6 +28,7 @@ import { CloudinaryModule } from './cloudinary/cloudinary.module';
 import { VendorsModule } from './vendors/vendors.module';
 import { SmallSmallModule } from './small-small/small-small.module';
 import { ReceiptsModule } from './receipts/receipts.module';
+import { WaitlistModule } from './waitlist/waitlist.module';
 
 @Module({
   imports: [
@@ -68,6 +69,9 @@ import { ReceiptsModule } from './receipts/receipts.module';
     CloudinaryModule,
     VendorsModule,
     SmallSmallModule,
+
+    // ── Waitlist ──
+    WaitlistModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

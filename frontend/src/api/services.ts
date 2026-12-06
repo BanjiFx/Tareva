@@ -170,6 +170,10 @@ export const adminApi = {
 
 // ── Super Admin ───────────────────────────────────────────────
 export const superAdminApi = {
+  getWaitlist:        (params?: any) => api.get('/admin/waitlist', { params }),
+getWaitlistStats:   ()             => api.get('/admin/waitlist/stats'),
+sendWaitlistTest:   (data: any)    => api.post('/admin/waitlist/test', data),
+sendWaitlistLaunch: (data: any)    => api.post('/admin/waitlist/send', data),
   getDashboard:       ()                           => api.get('/admin/dashboard'),
   getUsers:           (params?: any)               => api.get('/admin/users', { params }),
   updateUserRole:     (id: string, role: string)   => api.patch(`/admin/users/${id}/role`, { role }),

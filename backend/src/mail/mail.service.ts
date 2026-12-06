@@ -6,15 +6,18 @@
 //
 // Public methods: sendPasswordReset / sendEmailVerification /
 // sendPinChangeOtp / sendTwoFactorOtp / sendBankAccountAlert /
-// sendNewChatMessage / sendSmallSmallUpdate.
+// sendNewChatMessage / sendSmallSmallUpdate / sendWaitlistLaunch.
 // All return true/false (they never throw).
 //
 // sendNewChatMessage(to, firstName, senderName, productName, text, path):
 // "you have a new message" email for the Small Small customer/vendor chat.
 //
-// NEW (this pass): sendSmallSmallUpdate(to, firstName, title, message, path, buttonLabel):
+// sendSmallSmallUpdate(to, firstName, title, message, path, buttonLabel):
 // one simple email for Pay Small Small events (a customer finished paying, you have been paid,
 // goods sent, refund, and so on). The app calls it for the important order events.
+//
+// NEW: sendWaitlistLaunch(to, firstName, subject, message, unsubscribeUrl):
+// the "we have launched" email for people on the waitlist. Always has an unsubscribe link.
 //
 // Node's "fetch failed" hides the real reason in err.cause. We log it
 // (ENOTFOUND = DNS, ETIMEDOUT / UND_ERR_CONNECT_TIMEOUT = blocked or slow
@@ -435,5 +438,43 @@ export class MailService {
     `);
 
     return this.send(to, `${this.appName}: ${title || 'an update on your order'}`, html, `LINK: ${url}`);
+  }
+
+  // NEW: launch / update email for people on the waitlist.
+  //   subject        = the email subject (also shown as the headline)
+  //   message        = the full text (made HTML-safe here)
+  //   unsubscribeUrl = the personal unsubscribe link for this person
+  async sendWaitlistLaunch(
+    to: string,
+    firstName: string,
+    subject: string,
+    message: string,
+    unsubscribeUrl: string,
+  ): Promise<boolean> {
+    const safeSubject = this.escapeHtml(subject || `${this.appName} update`);
+    const safeMessage = this.escapeHtml(String(message ?? '').trim()).replace(/\n/g, '<br>');
+
+    const html = this.emailWrapper(`
+      <h2 style="font-size: 22px; font-weight: 700; color: #1a1a1a; margin-bottom: 8px;">${safeSubject}</h2>
+      <p style="color: #666; font-size: 14px; line-height: 1.6;">
+        Hi ${this.escapeHtml(firstName) || 'there'},<br><br>
+        ${safeMessage}
+      </p>
+
+      <div style="text-align: center; margin: 32px 0;">
+        <a href="${this.frontendUrl}"
+           style="display: inline-block; background: #1B5C3C; color: #fff; font-size: 14px; font-weight: 600;
+                  padding: 12px 32px; border-radius: 8px; text-decoration: none;">
+          Open ${this.appName}
+        </a>
+      </div>
+
+      <p style="color: #999; font-size: 11px; line-height: 1.5; text-align: center;">
+        You're receiving this because you joined the ${this.appName} waitlist.<br>
+        <a href="${unsubscribeUrl}" style="color: #999;">Unsubscribe</a>
+      </p>
+    `);
+
+    return this.send(to, `${this.appName}: ${subject || 'update'}`, html, `WAITLIST: ${to}`);
   }
 }

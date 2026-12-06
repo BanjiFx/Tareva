@@ -1632,6 +1632,20 @@ model SsChatMessage {
   @@map("ss_chat_messages")
 }
 
+// ── Waitlist before tareva lunch  ─
+model WaitlistSignup {
+  id           String    @id @default(uuid())
+  name         String
+  email        String?   @unique
+  phone        String?   @unique
+  interests    String[]  @default([])
+  unsubscribed Boolean   @default(false)
+  notifiedAt   DateTime? @map("notified_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+
+  @@map("waitlist_signups")
+}
+
 // ── Company payments: requested by Accounts, approved by a Super Admin ──
 model CompanyExpense {
   id              String    @id @default(uuid())

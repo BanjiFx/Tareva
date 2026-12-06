@@ -5,11 +5,12 @@ import { Skeleton, Modal } from '@/components/ui'
 import { superAdminApi, paymentsApi, accountsApi } from '@/api/services'
 import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
+import WaitlistTab from '@/components/WaitlistTab.tsx'
 import dayjs from 'dayjs'
 import relativeTime from 'dayjs/plugin/relativeTime'
 dayjs.extend(relativeTime)
 
-type Tab = 'overview' | 'cs-oversight' | 'users' | 'revenue' | 'settings' | 'audit'
+type Tab = 'overview' | 'cs-oversight' | 'users' | 'revenue' | 'settings' | 'audit' | 'waitlist'
 
 const rv = (r: string) => ({ SUPER_ADMIN:'success', ADMIN:'brand', CUSTOMER_SERVICE:'warning', USER:'neutral' } as any)[r] || 'neutral'
 const sv = (s: string) => ({ ACTIVE:'success', BANNED:'danger', SUSPENDED:'warning' } as any)[s] || 'neutral'
@@ -700,6 +701,7 @@ export default function SuperAdminPage() {
     { id: 'revenue',      label: 'Company Revenue'   },
     { id: 'settings',     label: 'Platform Settings' },
     { id: 'audit',        label: 'Full Audit Log'    },
+    { id: 'waitlist',     label: 'Waitlist'          },
   ]
 
   // ── Helpers for audit log rendering ───────────────────────
@@ -806,6 +808,9 @@ export default function SuperAdminPage() {
 
         {/* ── Overview ── */}
         {tab === 'overview' && <Overview onTab={setTab} onLog={setLogDetail} />}
+
+        {/* ── Waitlist ── */}
+        {tab === 'waitlist' && <WaitlistTab />}
 
         {/* ── CS Oversight ── */}
         {tab === 'cs-oversight' && (

@@ -13,6 +13,9 @@ import { MaintenanceScreen } from '@/components/ui/MaintenanceScreen'
 import { MaintenanceBanner } from '@/components/ui/MaintenanceBanner'
 import MessagesBubble from '@/components/MessagesBubble'
 import MessagesPage from '@/pages/messages/MessagesPage'
+import WaitlistTab from '@/components/WaitlistTab'
+import WaitlistPage from '@/pages/WaitlistPage'
+
 
 import LoginPage       from '@/pages/auth/LoginPage'
 import RegisterPage    from '@/pages/auth/RegisterPage'
@@ -158,6 +161,7 @@ export default function App() {
               <AnimatePresence mode="wait">
                 <Routes location={location} key={location.pathname}>
                   <Route path="/"                element={<LandingPage />} />
+                  <Route path="/waitlist"        element={<WaitlistPage />} />
                   <Route path="/login"           element={<GuestOnly><LoginPage /></GuestOnly>} />
                   <Route path="/register"        element={<GuestOnly><RegisterPage /></GuestOnly>} />
                   <Route path="/verify-email"    element={<VerifyEmail />} />
@@ -185,6 +189,7 @@ export default function App() {
                   <Route path="/support"         element={<RequireAuth><SupportPage /></RequireAuth>} />
                   <Route path="/customer-service" element={<RequireAuth><RequireCustomerService><CustomerServiceDashboardPage /></RequireCustomerService></RequireAuth>} />
                   <Route path="/admin"           element={<RequireAuth><RequireAdmin><AdminPage /></RequireAdmin></RequireAuth>} />
+                  <Route path="/admin/waitlist"  element={<RequireAuth><RequireSuperAdmin><WaitlistTab /></RequireSuperAdmin></RequireAuth>} />
                   <Route path="/super-admin"     element={<RequireAuth><RequireSuperAdmin><SuperAdminPage /></RequireSuperAdmin></RequireAuth>} />
                   <Route path="/accounts"        element={<RequireAuth><RequireAccounts><AccountsPage /></RequireAccounts></RequireAuth>} />
                   <Route path="/verify-receipt/:code" element={<VerifyReceiptPage />} />
