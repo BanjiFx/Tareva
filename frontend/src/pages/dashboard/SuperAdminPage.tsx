@@ -5,7 +5,7 @@ import { Skeleton, Modal } from '@/components/ui'
 import { superAdminApi, paymentsApi, accountsApi } from '@/api/services'
 import { useAuthStore } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
-import WaitlistTab from '@/components/WaitlistTab.tsx'
+import WaitlistTab from '@/components/WaitlistTab'
 import dayjs from 'dayjs'
 import relativeTime from 'dayjs/plugin/relativeTime'
 dayjs.extend(relativeTime)
