@@ -2,8 +2,9 @@
 // Browse and search products that customers can pay for small small.
 // Products sit side by side (2 across on a phone, 3 on a tablet, 4 on a computer)
 // and slide in one after another. The look for this page lives in ShopStyles below.
+// Products from verified vendors are shown first.
 
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { useNavigate } from 'react-router-dom'
 import DashboardLayout from '@/components/layout/DashboardLayout'
@@ -153,6 +154,14 @@ export default function ShopPage() {
     return () => { cancelled = true }
   }, [dq, category, page])
 
+  // verified vendors first, everyone else after (order inside each group stays the same)
+  const items = useMemo(() => {
+    if (!data) return []
+    return [...data.items].sort(
+      (a, b) => Number(!!b.vendor.isVerified) - Number(!!a.vendor.isVerified)
+    )
+  }, [data])
+
   const pages = data ? Math.max(1, Math.ceil(data.total / data.pageSize)) : 1
 
   return (
@@ -198,7 +207,7 @@ export default function ShopPage() {
 
             {/* the key makes the cards slide in again whenever the search, category or page changes */}
             <div className="ss-grid" key={`${dq}|${category}|${page}`}>
-              {data?.items.map((p, i) => (
+              {items.map((p, i) => (
                 <button
                   key={p.id}
                   type="button"

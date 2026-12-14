@@ -43,3 +43,9 @@ Thumbs.db
 .turbo/
 
 *.bak*
+node_modules
+.env
+.env.*
+dist
+build
+.next
