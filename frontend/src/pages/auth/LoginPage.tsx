@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useNavigate, useLocation } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
@@ -36,8 +36,20 @@ export default function LoginPage() {
   const [pinLoading, setPinLoading]     = useState(false)
   const [tfa, setTfa] = useState<{ token: string; email?: string } | null>(null)
 
+  // the email address that is waiting to be verified (set when sign-in says "verify your email")
+  const [needsVerify, setNeedsVerify] = useState<string | null>(null)
+  const [resendBusy, setResendBusy]   = useState(false)
+  const [cooldown, setCooldown]       = useState(0) // seconds until the resend button works again
+
   const { register, handleSubmit, formState: { errors }, setError } = useForm<FormData>({ resolver: zodResolver(schema) })
   const { register: regPin, handleSubmit: hsPIN, formState: { errors: pinErrors } } = useForm<PinData>({ resolver: zodResolver(pinSchema) })
+
+  // counts the resend cooldown down, one second at a time
+  useEffect(() => {
+    if (cooldown <= 0) return
+    const t = setTimeout(() => setCooldown(c => c - 1), 1000)
+    return () => clearTimeout(t)
+  }, [cooldown])
 
   // shared by normal login and 2FA login
   const finishLogin = (user: any) => {
@@ -46,6 +58,7 @@ export default function LoginPage() {
   }
 
   const onSubmit = async (data: FormData) => {
+    setNeedsVerify(null)
     try {
       const result: any = await login.mutateAsync(data)
       const payload = result?.data?.twoFactorRequired !== undefined ? result.data : result
@@ -59,7 +72,27 @@ export default function LoginPage() {
 
       finishLogin(result?.user || result?.data?.user)
     } catch (err: any) {
-      setError('root', { message: err.response?.data?.message || 'Login failed' })
+      const message = err.response?.data?.message || 'Login failed'
+      setError('root', { message })
+      // "Please verify your email before logging in..." -> offer the resend button
+      if (/verify your email/i.test(String(message))) {
+        setNeedsVerify(data.email)
+        setCooldown(60) // a link was just sent (or sent a moment ago), so wait a minute before sending another
+      }
+    }
+  }
+
+  const resendVerification = async () => {
+    if (!needsVerify || resendBusy || cooldown > 0) return
+    setResendBusy(true)
+    try {
+      const res: any = await authApi.resendVerification(needsVerify)
+      showToast(res?.data?.message || 'A new verification link has been sent. Check your inbox and spam folder.', 'success')
+      setCooldown(60)
+    } catch (err: any) {
+      showToast(err?.response?.data?.message || 'Could not send the email. Please try again.', 'error')
+    } finally {
+      setResendBusy(false)
     }
   }
 
@@ -118,6 +151,15 @@ export default function LoginPage() {
           initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }}>
           {errors.root.message}
         </motion.div>
+      )}
+
+      {needsVerify && (
+        <div className="-mt-2 mb-5">
+          <button type="button" onClick={resendVerification} disabled={resendBusy || cooldown > 0}
+            className="text-[12px] font-bold text-brand disabled:opacity-50 disabled:cursor-not-allowed">
+            {resendBusy ? 'Sending…' : cooldown > 0 ? `Resend verification email in ${cooldown}s` : 'Resend verification email'}
+          </button>
+        </div>
       )}
 
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">

@@ -8,8 +8,7 @@
 // ADDED (previous pass): register() accepts optional avatarUrl.
 // FIX (previous pass): phone OTP security (HMAC-hashed code, randomInt,
 //   constant-time compare, 503 when SMS fails).
-//
-// ADDED (this pass): real two-factor authentication (email OTP).
+// ADDED (previous pass): real two-factor authentication (email OTP).
 //   - POST /auth/2fa/send-otp       — emails a code to enable/disable 2FA
 //   - POST /auth/2fa/enable         — confirm code -> twoFactorEnabled = true
 //   - POST /auth/2fa/disable        — password + code -> twoFactorEnabled = false
@@ -22,6 +21,13 @@
 //   secret and uses `uid` (not `sub`) so it can never pass as an access token.
 //   MailService.send() returns false on failure instead of throwing, so
 //   issueTwoFactorCode() checks the return value and fails loudly.
+//
+// ADDED (this pass): RESEND EMAIL VERIFICATION.
+//   - POST /auth/resend-verification  { email } -> a fresh link is emailed (3 per minute per IP)
+//   - login(): if the password is right but the email is not verified, a fresh link is sent
+//     automatically (at most one per minute) instead of leaving the person stuck.
+//   - A new link makes every older unused link stop working, so only the newest one counts.
+//   - The answer never says whether an email address has an account.
 // ============================================================
 
 import {
@@ -143,6 +149,11 @@ export class VerifyEmailDto {
   token: string;
 }
 
+export class ResendVerificationDto {
+  @IsEmail({}, { message: 'Please provide a valid email address' })
+  email: string;
+}
+
 export class VerifyPasswordDto {
   @IsString()
   @MinLength(1)
@@ -197,6 +208,9 @@ export class TwoFactorResendDto {
 }
 
 type TwoFactorType = '2fa_enable' | '2fa_disable' | '2fa_login';
+
+// A new verification email can be sent at most once per this many milliseconds, per person
+const VERIFY_EMAIL_COOLDOWN_MS = 60 * 1000;
 
 // ── JWT Strategies ────────────────────────────────────────────
 
@@ -354,7 +368,15 @@ export class AuthService {
 
     if (!user.isEmailVerified) {
       await logAttempt(false, 'EMAIL_NOT_VERIFIED');
-      throw new UnauthorizedException('Please verify your email before logging in. Check your inbox for the verification link.');
+      // The password was right, so instead of leaving the person stuck we send a fresh link
+      // (at most one per minute). The sign-in page also shows a "Resend verification email" button.
+      let result: 'sent' | 'cooldown' | 'blocked' | 'failed' = 'failed';
+      try { result = await this.issueVerificationEmail(user); } catch { result = 'failed'; }
+      const note =
+        result === 'sent'     ? ' We just sent you a new verification link.' :
+        result === 'cooldown' ? ' A verification link was sent a moment ago. Check your inbox and spam folder.' :
+                                ' Use "Resend verification email" below.';
+      throw new UnauthorizedException(`Please verify your email before logging in.${note}`);
     }
 
     if (user.deletedAt)              { await logAttempt(false, 'ACCOUNT_DELETED');   throw new UnauthorizedException('This account no longer exists.'); }
@@ -647,22 +669,76 @@ export class AuthService {
     return { message: 'Phone verified', phoneVerifiedToken };
   }
 
-  async sendVerificationEmail(userId: string, email: string, firstName: string) {
+  // ── Email verification ─────────────────────────────────────
+
+  // Creates a new 24-hour link and emails it. Every older UNUSED link is cancelled first,
+  // so only the newest one works. Returns true when the email was handed to the mail service.
+  async sendVerificationEmail(userId: string, email: string, firstName: string): Promise<boolean> {
+    await this.prisma.verificationToken.updateMany({
+      where: { userId, type: 'email_verification', usedAt: null },
+      data: { usedAt: new Date() },
+    });
+
     const token = nanoid(64);
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-
-    await this.prisma.verificationToken.create({
+    const record = await this.prisma.verificationToken.create({
       data: { userId, token, type: 'email_verification', expiresAt },
     });
 
-    await this.mailService.sendEmailVerification(email, firstName, token);
+    const sent = await this.mailService.sendEmailVerification(email, firstName, token);
+    if (!sent) {
+      // the email never left: cancel this link so it cannot count as "sent a moment ago" and the person can retry at once
+      await this.prisma.verificationToken.update({ where: { id: record.id }, data: { usedAt: new Date() } }).catch(() => {});
+    }
+    return sent;
+  }
+
+  // Sends a fresh link unless one was already sent in the last minute.
+  //   'sent'     a new email went out
+  //   'cooldown' one went out less than a minute ago (nothing sent)
+  //   'blocked'  the account is deleted, suspended or banned (nothing sent)
+  //   'failed'   the mail service could not send it
+  async issueVerificationEmail(user: {
+    id: string; email: string; firstName: string; status?: string | null; deletedAt?: Date | null;
+  }): Promise<'sent' | 'cooldown' | 'blocked' | 'failed'> {
+    if (user.deletedAt || user.status === 'BANNED' || user.status === 'SUSPENDED') return 'blocked';
+
+    const recent = await this.prisma.verificationToken.findFirst({
+      where: {
+        userId: user.id, type: 'email_verification', usedAt: null,
+        createdAt: { gt: new Date(Date.now() - VERIFY_EMAIL_COOLDOWN_MS) },
+      },
+      select: { id: true },
+    });
+    if (recent) return 'cooldown';
+
+    const sent = await this.sendVerificationEmail(user.id, user.email, user.firstName);
+    return sent ? 'sent' : 'failed';
+  }
+
+  // Used by the "Resend verification email" button. The answer is the same whether or not the
+  // email has an account, so nobody can use it to find out who is registered.
+  async resendVerification(email: string) {
+    const generic = { message: 'If that email is waiting to be verified, a new link has been sent. Check your inbox and spam folder.' };
+
+    const user = await this.prisma.user.findUnique({
+      where: { email: email.toLowerCase() },
+      select: { id: true, email: true, firstName: true, status: true, deletedAt: true, isEmailVerified: true },
+    });
+    if (!user || user.isEmailVerified) return generic;
+
+    const result = await this.issueVerificationEmail(user);
+    if (result === 'failed') {
+      throw new ServiceUnavailableException('Could not send the email right now. Please try again shortly.');
+    }
+    return generic;
   }
 
   async verifyEmail(dto: VerifyEmailDto) {
     const record = await this.prisma.verificationToken.findUnique({ where: { token: dto.token } });
     if (!record) throw new BadRequestException('Invalid verification token');
-    if (record.expiresAt < new Date()) throw new BadRequestException('Verification token expired');
-    if (record.usedAt) throw new BadRequestException('Token already used');
+    if (record.expiresAt < new Date()) throw new BadRequestException('Verification token expired. Please request a new verification email from the sign-in page.');
+    if (record.usedAt) throw new BadRequestException('This link was already used or was replaced by a newer email. If you still cannot sign in, request a new verification email from the sign-in page.');
 
     await this.prisma.executeTransaction(async (tx) => {
       await tx.user.update({ where: { id: record.userId }, data: { isEmailVerified: true, status: 'ACTIVE' } });
@@ -880,6 +956,14 @@ export class AuthController {
   @ApiOperation({ summary: 'Verify email address' })
   verifyEmail(@Body() dto: VerifyEmailDto) {
     return this.authService.verifyEmail(dto);
+  }
+
+  @Post('resend-verification')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ long: { ttl: 60000, limit: 3 } })
+  @ApiOperation({ summary: 'Email a new verification link (older links stop working)' })
+  resendVerification(@Body() dto: ResendVerificationDto) {
+    return this.authService.resendVerification(dto.email);
   }
 
   @Post('forgot-password')

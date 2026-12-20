@@ -10,6 +10,8 @@ export const authApi = {
   logout: () => api.post('/auth/logout'),
   refresh: () => api.post<ApiResponse<{ accessToken: string; user: User }>>('/auth/refresh'),
   verifyEmail: (token: string) => api.post('/auth/verify-email', { token }),
+  // sends a new verification link (older links stop working). The reply is the same whether or not the email has an account.
+  resendVerification: (email: string) => api.post<{ message: string }>('/auth/resend-verification', { email }),
   forgotPassword: (email: string) => api.post('/auth/forgot-password', { email }),
   resetPassword: (token: string, newPassword: string) => api.post('/auth/reset-password', { token, newPassword }),
   setTransactionPin: (pin: string) => api.post('/auth/transaction-pin', { pin }),

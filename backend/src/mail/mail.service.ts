@@ -19,6 +19,10 @@
 // NEW: sendWaitlistLaunch(to, firstName, subject, message, unsubscribeUrl):
 // the "we have launched" email for people on the waitlist. Always has an unsubscribe link.
 //
+// FIX (this pass): FRONTEND_URL may hold SEVERAL website addresses separated by commas
+// (the backend uses the whole list for CORS). Links in emails must use only the FIRST one,
+// otherwise a link looked like "https://a.app,https://b.app/verify-email?token=..." and led to a dead page.
+//
 // Node's "fetch failed" hides the real reason in err.cause. We log it
 // (ENOTFOUND = DNS, ETIMEDOUT / UND_ERR_CONNECT_TIMEOUT = blocked or slow
 // network, ECONNRESET = connection dropped).
@@ -32,7 +36,7 @@
 //   MAILJET_SECRET_KEY=...
 //   EMAIL_FROM=your-verified-sender@example.com   (bare address only)
 //   APP_NAME=TAREVA                              (optional)
-//   FRONTEND_URL=http://localhost:5173             (used to build the links)
+//   FRONTEND_URL=http://localhost:5173             (used to build the links; the FIRST address is used in emails)
 // ============================================================
 
 import { Injectable, Logger } from '@nestjs/common';
@@ -64,7 +68,11 @@ export class MailService {
     // The display name is sent separately via `Name` below, using APP_NAME.
     this.fromEmail = this.configService.get<string>('EMAIL_FROM', '');
     this.appName = this.configService.get<string>('APP_NAME', 'TAREVA');
-    this.frontendUrl = this.configService.get<string>('FRONTEND_URL', 'http://localhost:5173');
+
+    // FRONTEND_URL can be a list ("https://a.app,https://b.app"). Emails use the first address,
+    // without spaces and without a trailing slash.
+    const rawFrontend = this.configService.get<string>('FRONTEND_URL', 'http://localhost:5173') || '';
+    this.frontendUrl = (rawFrontend.split(',')[0] || '').trim().replace(/\/+$/, '') || 'http://localhost:5173';
 
     if (DEV_MODE) {
       this.logger.warn('MAIL_DEV_MODE is ON — emails are printed here and NOTHING is sent. Never use in production.');
