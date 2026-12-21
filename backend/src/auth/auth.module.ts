@@ -21,18 +21,30 @@
 //   secret and uses `uid` (not `sub`) so it can never pass as an access token.
 //   MailService.send() returns false on failure instead of throwing, so
 //   issueTwoFactorCode() checks the return value and fails loudly.
-//
-// ADDED (this pass): RESEND EMAIL VERIFICATION.
+// ADDED (previous pass): RESEND EMAIL VERIFICATION.
 //   - POST /auth/resend-verification  { email } -> a fresh link is emailed (3 per minute per IP)
 //   - login(): if the password is right but the email is not verified, a fresh link is sent
 //     automatically (at most one per minute) instead of leaving the person stuck.
 //   - A new link makes every older unused link stop working, so only the newest one counts.
 //   - The answer never says whether an email address has an account.
+//
+// ADDED (this pass): AUTHENTICATOR APP (TOTP) AS A SECOND 2FA OPTION.
+//   - Each user has twoFactorMethod = 'EMAIL' or 'AUTHENTICATOR'. Email 2FA is unchanged.
+//   - GET  /auth/2fa/status                   -> { twoFactorEnabled, twoFactorMethod, backupCodesRemaining }
+//   - POST /auth/2fa/totp/setup   { password } -> { qrDataUrl, manualKey } (secret kept as "pending")
+//   - POST /auth/2fa/totp/enable  { code }     -> confirms the first code, turns it on, returns backup codes ONCE
+//   - POST /auth/2fa/backup-codes/regenerate { password, code } -> 10 new backup codes
+//   - login(): for AUTHENTICATOR users NO email is sent; response has twoFactorMethod = 'AUTHENTICATOR'.
+//   - /auth/2fa/login/verify accepts the 6-digit app code OR a backup code (each backup code works once).
+//   - A 6-digit app code cannot be used twice (its 30-second step is remembered).
+//   - Secrets are encrypted (AES-256-GCM, TOTP_ENCRYPTION_KEY). Backup codes are stored as hashes only.
+//   - After 5 wrong 2FA codes in 15 minutes the person must wait.
+//   - Disabling AUTHENTICATOR 2FA needs password + app code (or a backup code). No email is sent.
 // ============================================================
 
 import {
   Module, Controller, Post, Get, Body, Req, Res,
-  UseGuards, HttpCode, HttpStatus, UnauthorizedException,
+  UseGuards, HttpCode, HttpStatus, HttpException, UnauthorizedException,
   BadRequestException, ConflictException, Injectable,
   NotFoundException, ServiceUnavailableException,
 } from '@nestjs/common';
@@ -46,7 +58,7 @@ import { IsEmail, IsString, MinLength, MaxLength, IsOptional, Matches, IsIn } fr
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import * as argon2 from 'argon2';
-import { createHmac, randomInt, timingSafeEqual } from 'crypto';
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { UsersService } from '../users/users.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -58,6 +70,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
 import { SmsModule } from '../sms/sms.module';
 import { TermiiService } from '../sms/termii.service';
 import { WhatsappVerifyController, WhatsappVerifyService } from './whatsapp';
+import { TotpService } from './totp.service';
 
 // ── DTOs ─────────────────────────────────────────────────────
 
@@ -177,19 +190,21 @@ export class TwoFactorSendDto {
   purpose: 'enable' | 'disable';
 }
 
+// Exactly 6 digits (used to turn 2FA on)
 export class TwoFactorCodeDto {
   @IsString()
   @Matches(/^\d{6}$/, { message: 'Enter the 6-digit code' })
   code: string;
 }
 
+// A 6-digit code OR a backup code like "a1b2c-3d4e5"
 export class DisableTwoFactorDto {
   @IsString()
   @MinLength(1, { message: 'Enter your password' })
   password: string;
 
   @IsString()
-  @Matches(/^\d{6}$/, { message: 'Enter the 6-digit code' })
+  @Matches(/^[A-Za-z0-9\s-]{6,16}$/, { message: 'Enter the 6-digit code or a backup code' })
   code: string;
 }
 
@@ -198,7 +213,7 @@ export class TwoFactorLoginDto {
   twoFactorToken: string;
 
   @IsString()
-  @Matches(/^\d{6}$/, { message: 'Enter the 6-digit code' })
+  @Matches(/^[A-Za-z0-9\s-]{6,16}$/, { message: 'Enter the 6-digit code or a backup code' })
   code: string;
 }
 
@@ -207,10 +222,32 @@ export class TwoFactorResendDto {
   twoFactorToken: string;
 }
 
+export class TotpSetupDto {
+  @IsString()
+  @MinLength(1, { message: 'Enter your password' })
+  password: string;
+}
+
+export class RegenerateBackupCodesDto {
+  @IsString()
+  @MinLength(1, { message: 'Enter your password' })
+  password: string;
+
+  @IsString()
+  @Matches(/^[A-Za-z0-9\s-]{6,16}$/, { message: 'Enter the 6-digit code or a backup code' })
+  code: string;
+}
+
 type TwoFactorType = '2fa_enable' | '2fa_disable' | '2fa_login';
 
 // A new verification email can be sent at most once per this many milliseconds, per person
 const VERIFY_EMAIL_COOLDOWN_MS = 60 * 1000;
+
+// After this many wrong 2FA codes inside the window, login 2FA is paused for that person
+const TFA_MAX_FAILS = 5;
+const TFA_FAIL_WINDOW_MS = 15 * 60 * 1000;
+
+const BACKUP_CODE_COUNT = 10;
 
 // ── JWT Strategies ────────────────────────────────────────────
 
@@ -282,6 +319,7 @@ export class AuthService {
     private readonly notificationsService: NotificationsService,
     private readonly mailService: MailService,
     private readonly termii: TermiiService,
+    private readonly totp: TotpService,
   ) {}
 
   async register(dto: RegisterDto, ipAddress: string) {
@@ -345,7 +383,8 @@ export class AuthService {
       where: { email: dto.email.toLowerCase() },
       select: {
         id: true, email: true, passwordHash: true, status: true, firstName: true,
-        role: true, isEmailVerified: true, deletedAt: true, twoFactorEnabled: true,
+        role: true, isEmailVerified: true, deletedAt: true,
+        twoFactorEnabled: true, twoFactorMethod: true,
       },
     });
 
@@ -383,14 +422,21 @@ export class AuthService {
     if (user.status === 'SUSPENDED') { await logAttempt(false, 'ACCOUNT_SUSPENDED'); throw new UnauthorizedException('Account suspended. Contact support.'); }
     if (user.status === 'BANNED')    { await logAttempt(false, 'ACCOUNT_BANNED');    throw new UnauthorizedException('Account banned.'); }
 
-    // 2FA: password was right, but no session until the emailed code is confirmed.
+    // 2FA: password was right, but no session until the second step is confirmed.
     if (user.twoFactorEnabled) {
-      const email = await this.issueTwoFactorCode(user.id, '2fa_login', 5 * 60 * 1000);
       const twoFactorToken = this.jwtService.sign(
         { uid: user.id, purpose: '2fa-login' },
         { secret: this.tfaSecret(), expiresIn: '10m' },
       );
-      return { twoFactorRequired: true, twoFactorToken, maskedEmail: this.maskEmail(email) };
+
+      // Authenticator app: nothing to send, the person opens their app.
+      if (user.twoFactorMethod === 'AUTHENTICATOR') {
+        return { twoFactorRequired: true, twoFactorToken, twoFactorMethod: 'AUTHENTICATOR' };
+      }
+
+      // Email: same as before.
+      const email = await this.issueTwoFactorCode(user.id, '2fa_login', 5 * 60 * 1000);
+      return { twoFactorRequired: true, twoFactorToken, twoFactorMethod: 'EMAIL', maskedEmail: this.maskEmail(email) };
     }
 
     await logAttempt(true);
@@ -540,10 +586,16 @@ export class AuthService {
   }
 
   async sendTwoFactorOtp(userId: string, purpose: 'enable' | 'disable') {
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { twoFactorEnabled: true } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { twoFactorEnabled: true, twoFactorMethod: true },
+    });
     if (!user) throw new NotFoundException('User not found');
     if (purpose === 'enable' && user.twoFactorEnabled) throw new BadRequestException('Two-factor authentication is already on');
     if (purpose === 'disable' && !user.twoFactorEnabled) throw new BadRequestException('Two-factor authentication is already off');
+    if (purpose === 'disable' && user.twoFactorMethod === 'AUTHENTICATOR') {
+      throw new BadRequestException('Use the 6-digit code from your authenticator app (or a backup code).');
+    }
 
     const email = await this.issueTwoFactorCode(userId, purpose === 'enable' ? '2fa_enable' : '2fa_disable', 10 * 60 * 1000);
     return { message: 'Code sent to your email', maskedEmail: this.maskEmail(email) };
@@ -551,22 +603,216 @@ export class AuthService {
 
   async enableTwoFactor(userId: string, code: string) {
     await this.consumeTwoFactorCode(userId, '2fa_enable', code);
-    await this.prisma.user.update({ where: { id: userId }, data: { twoFactorEnabled: true } });
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: {
+        twoFactorEnabled: true,
+        twoFactorMethod: 'EMAIL',
+        totpSecretEncrypted: null,
+        totpPendingEncrypted: null,
+        totpLastStep: null,
+        backupCodeHashes: { set: [] },
+      },
+    });
     await this.prisma.auditLog.create({
-      data: { actorId: userId, action: 'TWO_FACTOR_ENABLED', entityType: 'User', entityId: userId },
+      data: { actorId: userId, action: 'TWO_FACTOR_ENABLED', entityType: 'User', entityId: userId, metadata: { method: 'EMAIL' } },
     }).catch(() => {});
-    return { twoFactorEnabled: true };
+    return { twoFactorEnabled: true, twoFactorMethod: 'EMAIL' };
   }
 
   async disableTwoFactor(userId: string, dto: DisableTwoFactorDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { twoFactorEnabled: true, twoFactorMethod: true },
+    });
+    if (!user) throw new NotFoundException('User not found');
+    if (!user.twoFactorEnabled) throw new BadRequestException('Two-factor authentication is already off');
+
     const pwOk = await this.verifyPassword(userId, dto.password);
     if (!pwOk) throw new UnauthorizedException('Incorrect password');
-    await this.consumeTwoFactorCode(userId, '2fa_disable', dto.code);
-    await this.prisma.user.update({ where: { id: userId }, data: { twoFactorEnabled: false } });
+
+    if (user.twoFactorMethod === 'AUTHENTICATOR') {
+      await this.verifyTotpOrBackup(userId, dto.code);
+    } else {
+      await this.consumeTwoFactorCode(userId, '2fa_disable', dto.code);
+    }
+
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: {
+        twoFactorEnabled: false,
+        twoFactorMethod: 'EMAIL',
+        totpSecretEncrypted: null,
+        totpPendingEncrypted: null,
+        totpLastStep: null,
+        backupCodeHashes: { set: [] },
+      },
+    });
     await this.prisma.auditLog.create({
-      data: { actorId: userId, action: 'TWO_FACTOR_DISABLED', entityType: 'User', entityId: userId },
+      data: { actorId: userId, action: 'TWO_FACTOR_DISABLED', entityType: 'User', entityId: userId, metadata: { method: user.twoFactorMethod } },
     }).catch(() => {});
     return { twoFactorEnabled: false };
+  }
+
+  // ── Two-factor authentication (authenticator app / TOTP) ───
+
+  private backupHash(userId: string, rawCode: string): string {
+    return createHmac('sha256', this.configService.get<string>('jwt.secret')!)
+      .update(`2fa-backup:${userId}:${rawCode}`)
+      .digest('hex');
+  }
+
+  // Returns the codes to show the person ONCE ("a1b2c-3d4e5") and the hashes to store.
+  private makeBackupCodes(userId: string): { plain: string[]; hashes: string[] } {
+    const plain: string[] = [];
+    const hashes: string[] = [];
+    for (let i = 0; i < BACKUP_CODE_COUNT; i++) {
+      const hex = randomBytes(5).toString('hex'); // 10 characters
+      plain.push(`${hex.slice(0, 5)}-${hex.slice(5)}`);
+      hashes.push(this.backupHash(userId, hex));
+    }
+    return { plain, hashes };
+  }
+
+  async getTwoFactorStatus(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { twoFactorEnabled: true, twoFactorMethod: true, backupCodeHashes: true },
+    });
+    if (!user) throw new NotFoundException('User not found');
+    return {
+      twoFactorEnabled: user.twoFactorEnabled,
+      twoFactorMethod: user.twoFactorMethod,
+      backupCodesRemaining: user.twoFactorMethod === 'AUTHENTICATOR' ? user.backupCodeHashes.length : 0,
+    };
+  }
+
+  // Step 1: needs the password. Makes a secret and keeps it as "pending" until the first code is confirmed.
+  async startTotpSetup(userId: string, password: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true, twoFactorEnabled: true, twoFactorMethod: true },
+    });
+    if (!user) throw new NotFoundException('User not found');
+    if (user.twoFactorEnabled && user.twoFactorMethod === 'AUTHENTICATOR') {
+      throw new BadRequestException('Authenticator app is already on');
+    }
+
+    const pwOk = await this.verifyPassword(userId, password);
+    if (!pwOk) throw new UnauthorizedException('Incorrect password');
+
+    const secret = this.totp.generateSecret();
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { totpPendingEncrypted: this.totp.encrypt(secret) },
+    });
+
+    const qrDataUrl = await this.totp.qrDataUrl(this.totp.keyUri(user.email, secret));
+    return { qrDataUrl, manualKey: secret };
+  }
+
+  // Step 2: the person types the first code from their app. If it is right, turn it on.
+  async enableTotp(userId: string, code: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { totpPendingEncrypted: true },
+    });
+    if (!user) throw new NotFoundException('User not found');
+    if (!user.totpPendingEncrypted) {
+      throw new BadRequestException('Start the setup again to get a new QR code.');
+    }
+
+    const secret = this.totp.decrypt(user.totpPendingEncrypted);
+    const step = this.totp.checkStep(code.trim(), secret);
+    if (step === null) throw new BadRequestException('Incorrect code. Check the code in your app and try again.');
+
+    const backup = this.makeBackupCodes(userId);
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: {
+        twoFactorEnabled: true,
+        twoFactorMethod: 'AUTHENTICATOR',
+        totpSecretEncrypted: this.totp.encrypt(secret),
+        totpPendingEncrypted: null,
+        totpLastStep: step,
+        backupCodeHashes: { set: backup.hashes },
+      },
+    });
+    await this.prisma.auditLog.create({
+      data: { actorId: userId, action: 'TWO_FACTOR_ENABLED', entityType: 'User', entityId: userId, metadata: { method: 'AUTHENTICATOR' } },
+    }).catch(() => {});
+
+    return { twoFactorEnabled: true, twoFactorMethod: 'AUTHENTICATOR', backupCodes: backup.plain };
+  }
+
+  async regenerateBackupCodes(userId: string, dto: RegenerateBackupCodesDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { twoFactorEnabled: true, twoFactorMethod: true },
+    });
+    if (!user) throw new NotFoundException('User not found');
+    if (!user.twoFactorEnabled || user.twoFactorMethod !== 'AUTHENTICATOR') {
+      throw new BadRequestException('Backup codes are only used with the authenticator app.');
+    }
+
+    const pwOk = await this.verifyPassword(userId, dto.password);
+    if (!pwOk) throw new UnauthorizedException('Incorrect password');
+    await this.verifyTotpOrBackup(userId, dto.code);
+
+    const backup = this.makeBackupCodes(userId);
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { backupCodeHashes: { set: backup.hashes } },
+    });
+    await this.prisma.auditLog.create({
+      data: { actorId: userId, action: 'TWO_FACTOR_BACKUP_CODES_REGENERATED', entityType: 'User', entityId: userId },
+    }).catch(() => {});
+
+    return { backupCodes: backup.plain };
+  }
+
+  // Accepts the 6-digit app code OR a backup code. Throws if wrong.
+  // - an app code can only be used once (its 30-second step is saved)
+  // - a backup code works once and is then removed
+  private async verifyTotpOrBackup(userId: string, rawCode: string): Promise<void> {
+    const bad = () => new BadRequestException('Incorrect or expired code');
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { totpSecretEncrypted: true, backupCodeHashes: true },
+    });
+    if (!user) throw bad();
+
+    const clean = rawCode.trim().toLowerCase().replace(/[\s-]/g, '');
+
+    // 6-digit app code
+    if (/^\d{6}$/.test(clean)) {
+      if (!user.totpSecretEncrypted) throw bad();
+      const step = this.totp.checkStep(clean, this.totp.decrypt(user.totpSecretEncrypted));
+      if (step === null) throw bad();
+
+      const claimed = await this.prisma.user.updateMany({
+        where: { id: userId, OR: [{ totpLastStep: null }, { totpLastStep: { lt: step } }] },
+        data: { totpLastStep: step },
+      });
+      if (claimed.count !== 1) throw bad(); // this code was already used
+      return;
+    }
+
+    // backup code (10 letters/numbers, dash and spaces ignored)
+    if (/^[a-f0-9]{10}$/.test(clean)) {
+      const hash = this.backupHash(userId, clean);
+      if (!user.backupCodeHashes.includes(hash)) throw bad();
+
+      const claimed = await this.prisma.user.updateMany({
+        where: { id: userId, backupCodeHashes: { has: hash } },
+        data: { backupCodeHashes: { set: user.backupCodeHashes.filter((h) => h !== hash) } },
+      });
+      if (claimed.count !== 1) throw bad();
+      return;
+    }
+
+    throw bad();
   }
 
   private readTwoFactorToken(token: string): string {
@@ -584,6 +830,15 @@ export class AuthService {
 
   async resendTwoFactorLogin(token: string) {
     const userId = this.readTwoFactorToken(token);
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { twoFactorMethod: true },
+    });
+    if (user?.twoFactorMethod === 'AUTHENTICATOR') {
+      throw new BadRequestException('Your code comes from your authenticator app. Nothing is sent by email.');
+    }
+
     const email = await this.issueTwoFactorCode(userId, '2fa_login', 5 * 60 * 1000);
     return { message: 'A new code has been sent', maskedEmail: this.maskEmail(email) };
   }
@@ -593,10 +848,27 @@ export class AuthService {
 
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
-      select: { id: true, email: true, status: true, role: true, deletedAt: true, twoFactorEnabled: true },
+      select: {
+        id: true, email: true, status: true, role: true, deletedAt: true,
+        twoFactorEnabled: true, twoFactorMethod: true,
+      },
     });
     if (!user || user.deletedAt || user.status === 'SUSPENDED' || user.status === 'BANNED') {
       throw new UnauthorizedException('Unable to sign in. Contact support.');
+    }
+
+    // Too many wrong codes recently: stop guessing (6-digit codes can otherwise be brute-forced)
+    const recentFails = await this.prisma.loginAttempt.count({
+      where: {
+        userId: user.id, success: false, reason: 'TWO_FACTOR_FAILED',
+        createdAt: { gt: new Date(Date.now() - TFA_FAIL_WINDOW_MS) },
+      },
+    });
+    if (recentFails >= TFA_MAX_FAILS) {
+      throw new HttpException(
+        'Too many incorrect codes. Please wait 15 minutes and log in again.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
     }
 
     const logAttempt = (success: boolean, reason?: string) =>
@@ -605,7 +877,11 @@ export class AuthService {
       }).catch(() => {});
 
     try {
-      await this.consumeTwoFactorCode(user.id, '2fa_login', dto.code);
+      if (user.twoFactorMethod === 'AUTHENTICATOR') {
+        await this.verifyTotpOrBackup(user.id, dto.code);
+      } else {
+        await this.consumeTwoFactorCode(user.id, '2fa_login', dto.code);
+      }
     } catch (err) {
       await logAttempt(false, 'TWO_FACTOR_FAILED');
       throw err;
@@ -890,7 +1166,7 @@ export class AuthController {
   @Post('2fa/login/verify')
   @HttpCode(HttpStatus.OK)
   @Throttle({ long: { ttl: 60000, limit: 10 } })
-  @ApiOperation({ summary: 'Finish login by confirming the emailed 2FA code' })
+  @ApiOperation({ summary: 'Finish login by confirming the 2FA code (email code, app code or backup code)' })
   verifyTwoFactorLogin(@Body() dto: TwoFactorLoginDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
     return this.authService.verifyTwoFactorLogin(dto, req.ip || '', req.headers['user-agent'] || '', res);
   }
@@ -898,9 +1174,17 @@ export class AuthController {
   @Post('2fa/login/resend')
   @HttpCode(HttpStatus.OK)
   @Throttle({ long: { ttl: 60000, limit: 3 } })
-  @ApiOperation({ summary: 'Resend the login 2FA code' })
+  @ApiOperation({ summary: 'Resend the login 2FA code (email method only)' })
   resendTwoFactorLogin(@Body() dto: TwoFactorResendDto) {
     return this.authService.resendTwoFactorLogin(dto.twoFactorToken);
+  }
+
+  @Get('2fa/status')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Is 2FA on, which method, and how many backup codes are left' })
+  getTwoFactorStatus(@Req() req: any) {
+    return this.authService.getTwoFactorStatus(req.user.id);
   }
 
   @Post('2fa/send-otp')
@@ -918,7 +1202,7 @@ export class AuthController {
   @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
   @Throttle({ long: { ttl: 60000, limit: 10 } })
-  @ApiOperation({ summary: 'Turn on 2FA after confirming the emailed code' })
+  @ApiOperation({ summary: 'Turn on email 2FA after confirming the emailed code' })
   enableTwoFactor(@Req() req: any, @Body() dto: TwoFactorCodeDto) {
     return this.authService.enableTwoFactor(req.user.id, dto.code);
   }
@@ -928,9 +1212,39 @@ export class AuthController {
   @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
   @Throttle({ long: { ttl: 60000, limit: 10 } })
-  @ApiOperation({ summary: 'Turn off 2FA with password + emailed code' })
+  @ApiOperation({ summary: 'Turn off 2FA with password + code (emailed code, app code or backup code)' })
   disableTwoFactor(@Req() req: any, @Body() dto: DisableTwoFactorDto) {
     return this.authService.disableTwoFactor(req.user.id, dto);
+  }
+
+  @Post('2fa/totp/setup')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ long: { ttl: 60000, limit: 5 } })
+  @ApiOperation({ summary: 'Start authenticator-app setup: returns a QR code and manual key' })
+  startTotpSetup(@Req() req: any, @Body() dto: TotpSetupDto) {
+    return this.authService.startTotpSetup(req.user.id, dto.password);
+  }
+
+  @Post('2fa/totp/enable')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ long: { ttl: 60000, limit: 10 } })
+  @ApiOperation({ summary: 'Finish authenticator-app setup with the first 6-digit code; returns backup codes once' })
+  enableTotp(@Req() req: any, @Body() dto: TwoFactorCodeDto) {
+    return this.authService.enableTotp(req.user.id, dto.code);
+  }
+
+  @Post('2fa/backup-codes/regenerate')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ long: { ttl: 60000, limit: 5 } })
+  @ApiOperation({ summary: 'Make 10 new backup codes (old ones stop working)' })
+  regenerateBackupCodes(@Req() req: any, @Body() dto: RegenerateBackupCodesDto) {
+    return this.authService.regenerateBackupCodes(req.user.id, dto);
   }
 
   @Post('refresh')
@@ -1048,7 +1362,7 @@ export class AuthController {
     SmsModule,
   ],
   controllers: [AuthController, WhatsappVerifyController],
-  providers: [AuthService, WhatsappVerifyService, JwtAccessStrategy, JwtRefreshStrategy, JwtAuthGuard, JwtRefreshGuard],
+  providers: [AuthService, TotpService, WhatsappVerifyService, JwtAccessStrategy, JwtRefreshStrategy, JwtAuthGuard, JwtRefreshGuard],
   exports: [AuthService, JwtAuthGuard, JwtRefreshGuard],
 })
 export class AuthModule {}

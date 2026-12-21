@@ -245,6 +245,11 @@ model User {
   postalCode          String?
   country             String?
   twoFactorEnabled    Boolean    @default(false)
+  twoFactorMethod     String     @default("EMAIL")
+  totpSecretEncrypted String?
+  totpPendingEncrypted String?
+  totpLastStep        Int?
+  backupCodeHashes    String[]   @default([])
 
   deletedAt           DateTime?
   createdAt           DateTime   @default(now())
