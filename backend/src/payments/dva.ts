@@ -39,7 +39,10 @@ export class DvaService {
     if (await this.get(userId)) throw new BadRequestException('You already have an account');
 
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!user.phone) throw new BadRequestException('Add your phone number first');
+
+    // use the phone on the account, or the one from identity verification
+    const phone = user.phone || kyc.phone;
+    if (!phone) throw new BadRequestException('Add your phone number first');
 
     try {
       await axios.post(
@@ -48,7 +51,7 @@ export class DvaService {
           email: user.email,
           first_name: user.firstName,
           last_name: user.lastName,
-          phone: user.phone,
+          phone,
           preferred_bank: process.env.PAYSTACK_DVA_BANK || 'test-bank',
           country: 'NG',
           bvn: dto.bvn, // sent to Paystack, not stored here
