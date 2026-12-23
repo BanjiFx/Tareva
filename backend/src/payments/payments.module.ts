@@ -380,6 +380,11 @@ export class PaymentsService {
   // User requests ₦X and receives ₦X minus platform and Paystack fees.
   async initiateWithdrawal(userId: string, dto: WithdrawDto) {
 
+    // Admin "Freeze withdrawals" switch
+    const settings = await this.prisma.platformSetting.findFirst({ select: { withdrawalsFrozen: true } })
+    if (settings?.withdrawalsFrozen)
+      throw new ForbiddenException('Withdrawals are temporarily paused')
+
     await this.assertKycVerified(userId)
 
     // ── Security gate #1: PIN ──

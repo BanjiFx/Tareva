@@ -51,11 +51,14 @@ export class BankAccountsService {
     return user
   }
 
-  /** Names we compare the bank name against: verified KYC name first, then profile name. */
+  /**
+   * Names we compare the bank name against. Once identity is verified, ONLY the
+   * verified name counts, because users can edit their profile name.
+   */
   private referenceNames(user: any): string[] {
     const kyc = [user.identityRecord?.firstName, user.identityRecord?.lastName].filter(Boolean).join(' ')
     const profile = [user.firstName, user.lastName].filter(Boolean).join(' ')
-    return [kyc, profile].filter(Boolean)
+    return [kyc || profile].filter(Boolean)
   }
 
   private async assertPin(user: any, pin: string) {
@@ -121,6 +124,7 @@ export class BankAccountsService {
       throw new BadRequestException('Could not save this account with our payment provider. Try again.')
     }
 
+    // Waiting period before a new account can receive money. Set BANK_ACCOUNT_HOLD_HOURS=0 to turn it off.
     const holdHours = Number(this.config.get('BANK_ACCOUNT_HOLD_HOURS') ?? 24)
     const isFirst = (await this.prisma.bankAccount.count({ where: { userId } })) === 0
     const row = await this.prisma.bankAccount.create({
