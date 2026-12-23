@@ -11,13 +11,17 @@
 //     Phone comes from registration, DOB comes from the NIN/BVN record.
 //   - DOB is shown as "23 February ••••" (the year is never displayed, and the
 //     backend no longer sends it: it returns dobDisplay = "23 February").
-//   - 2FA is <TwoFactorCard /> (email-code confirmed, own endpoints).
-// UPDATED (this pass):
+//   - 2FA is <TwoFactorCard /> (email code OR authenticator app, own endpoints).
 //   - Clearing an address field now really clears it: blank address fields ARE sent.
-//     (Before, every blank field was dropped from the request, so the old value stayed on the
-//     server while the page still said "Settings saved".)
 //   - After saving, the profile is read back from the server. If an address field did not
 //     save, the page says so and shows what is really stored, instead of claiming success.
+// UPDATED (this pass):
+//   - "Change password" opens <ChangePasswordModal /> right here (current password + new password,
+//     plus a 2FA code when 2FA is on). It no longer sends a logged-in person to /forgot-password,
+//     which bounced them to the dashboard.
+//   - PHONE FIX: the settings grids could be wider than the screen (State / Country ran off the
+//     right edge). Columns now use minmax(0, 1fr), cards can shrink, and the form fields
+//     switch to ONE column on very small screens.
 import { useState, useEffect, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useForm, UseFormRegister, UseFormSetFocus } from 'react-hook-form'
@@ -26,6 +30,7 @@ import { useAuthStore } from '@/stores/authStore'
 import DashboardLayout from '@/components/layout/DashboardLayout'
 import BankAccountsCard from '@/components/BankAccountsCard'
 import TwoFactorCard from '@/components/TwoFactorCard'
+import ChangePasswordModal from '@/components/ChangePasswordModal'
 import { kycApi } from '@/api/services'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
@@ -269,8 +274,8 @@ function ReadOnlyField({ label, value, placeholder, wide = false }: { label: str
 }
 
 function SettingsForm({ profile, userId, onSaved }: { profile: FullProfile; userId: string; onSaved: (d: Partial<FullProfile>) => void }) {
-  const navigate = useNavigate()
   const [twoFA, setTwoFA] = useState(!!profile.twoFactorEnabled)
+  const [showPw, setShowPw] = useState(false)
   const [status, setStatus] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null)
   const { register, handleSubmit, reset, setFocus, formState: { isSubmitting, isDirty } } = useForm<SettingsValues>({
     defaultValues: {
@@ -356,7 +361,7 @@ function SettingsForm({ profile, userId, onSaved }: { profile: FullProfile; user
               <span className="ps-row-title">Password</span>
               {pwChanged && <p className="ps-tiny">Last changed: {pwChanged}</p>}
             </div>
-            <button type="button" className="ps-ghost" onClick={() => navigate('/forgot-password')}>Change password</button>
+            <button type="button" className="ps-ghost" onClick={() => setShowPw(true)}>Change password</button>
           </div>
           {(profile.lastLoginInfo || profile.lastLoginAt) && (
             <p className="ps-login">Last login: {profile.lastLoginInfo ?? new Date(profile.lastLoginAt!).toLocaleString('en-NG')}</p>
@@ -373,6 +378,13 @@ function SettingsForm({ profile, userId, onSaved }: { profile: FullProfile; user
           {isSubmitting ? 'Saving…' : 'Save settings changes'} →
         </button>
       </div>
+
+      {showPw && (
+        <ChangePasswordModal
+          onClose={() => setShowPw(false)}
+          onDone={() => onSaved({ passwordChangedAt: new Date().toISOString() })}
+        />
+      )}
     </form>
   )
 }
@@ -640,7 +652,7 @@ const CSS = `
   .pp-btn-green:hover { background: #16A34A; }
   .pp-two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
   @media (max-width: 680px) { .pp-two-col { grid-template-columns: 1fr; } }
-  .pp-card { background: #fff; border: 1px solid #E5E7EB; border-radius: 18px; padding: 20px; box-shadow: 0 1px 4px rgba(0,0,0,.04); }
+  .pp-card { background: #fff; border: 1px solid #E5E7EB; border-radius: 18px; padding: 20px; box-shadow: 0 1px 4px rgba(0,0,0,.04); min-width: 0; }
   .pp-card-hd { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
   .pp-section-label { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #9CA3AF; }
   .pp-trust-row { display: flex; align-items: flex-end; gap: 6px; margin-bottom: 10px; }
@@ -736,17 +748,20 @@ const CSS = `
   .ps-hero-err { font-size: 11px; color: #DC2626; margin-top: 2px; }
   .ps-badge { font-size: 9px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #15803D; background: #DCFCE7; padding: 4px 8px; border-radius: 6px; }
   .ps-form { display: flex; flex-direction: column; gap: 16px; }
-  .ps-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-  @media (max-width: 760px) { .ps-grid { grid-template-columns: 1fr; } }
+  .ps-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  @media (max-width: 760px) { .ps-grid { grid-template-columns: minmax(0, 1fr); } }
   .ps-h { font-size: 13px; font-weight: 700; color: #111827; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid #F3F4F6; }
-  .ps-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .ps-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .ps-fields > * { min-width: 0; }
+  @media (max-width: 420px) { .ps-fields { grid-template-columns: minmax(0, 1fr); } }
   .ps-wide { grid-column: 1 / -1; }
   .ps-field label { display: block; font-size: 9px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: #9CA3AF; margin-bottom: 5px; }
-  .ps-input { display: flex; align-items: center; background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 8px; padding: 0 10px; transition: border-color .15s, box-shadow .15s; }
+  .ps-input { display: flex; align-items: center; background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 8px; padding: 0 10px; transition: border-color .15s, box-shadow .15s; min-width: 0; }
   .ps-input:focus-within { border-color: #22C55E; background: #fff; box-shadow: 0 0 0 3px rgba(34,197,94,.1); }
-  .ps-input input { flex: 1; min-width: 0; height: 38px; border: none; background: transparent; outline: none; font-family: inherit; font-size: 12px; color: #111827; }
+  .ps-input input { flex: 1; width: 100%; min-width: 0; height: 38px; border: none; background: transparent; outline: none; font-family: inherit; font-size: 12px; color: #111827; text-overflow: ellipsis; }
+  @media (max-width: 480px) { .ps-input input { font-size: 16px; } }
   .ps-locked input { color: #6B7280; }
-  .ps-pen { border: none; background: none; color: #9CA3AF; cursor: pointer; padding: 4px; display: flex; }
+  .ps-pen { border: none; background: none; color: #9CA3AF; cursor: pointer; padding: 4px; display: flex; flex-shrink: 0; }
   .ps-pen:hover, .ps-pen:focus-visible { color: #16A34A; }
   .ps-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0 12px; }
   .ps-row-line { border-top: 1px solid #F3F4F6; padding-top: 12px; }
@@ -768,7 +783,7 @@ const CSS = `
   .ps-nobank { padding: 12px 0; }
   .ps-link { width: 100%; margin-top: 12px; padding: 14px; background: none; border: 1px dashed #D1D5DB; border-radius: 10px; font-family: inherit; font-size: 11px; font-weight: 600; color: #166534; cursor: pointer; }
   .ps-link:hover { background: #F0FDF4; border-color: #86EFAC; }
-  .ps-save-row { display: flex; align-items: center; justify-content: flex-end; gap: 14px; }
+  .ps-save-row { display: flex; align-items: center; justify-content: flex-end; gap: 14px; flex-wrap: wrap; }
   .ps-save { font-family: inherit; font-size: 12px; font-weight: 600; color: #fff; background: #0B3D2A; border: none; border-radius: 8px; padding: 11px 20px; cursor: pointer; }
   .ps-save:hover:not(:disabled) { background: #0F5138; }
   .ps-save:disabled { opacity: .45; cursor: not-allowed; }
@@ -780,8 +795,8 @@ const CSS = `
   .kyc-pill.ok { color: #15803D; background: #DCFCE7; }
   .kyc-pill.warn { color: #B45309; background: #FEF3C7; }
   .kyc-pill.err { color: #B91C1C; background: #FEE2E2; }
-  .kyc-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
-  @media (max-width: 760px) { .kyc-grid { grid-template-columns: 1fr; } }
+  .kyc-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 760px) { .kyc-grid { grid-template-columns: minmax(0, 1fr); } }
   .kyc-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 10px; padding: 12px; }
   .kyc-label { font-size: 9px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: #9CA3AF; margin-bottom: 3px; }
   .kyc-value { font-size: 12px; font-weight: 600; color: #111827; font-family: 'DM Mono', monospace; }

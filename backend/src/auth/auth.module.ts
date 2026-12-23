@@ -1,14 +1,14 @@
 // ============================================================
 // AUTH MODULE — Full production authentication
 // ============================================================
-// ADDED (previous pass): verifyPassword() + POST /auth/verify-password.
-// ADDED (previous pass): OTP-for-PIN-change flow (send-pin-otp / change-pin).
-// FIX (previous pass): login() checks isEmailVerified.
-// FIX (previous pass): register() sends the verification email fire-and-forget.
-// ADDED (previous pass): register() accepts optional avatarUrl.
-// FIX (previous pass): phone OTP security (HMAC-hashed code, randomInt,
+// ADDED (earlier): verifyPassword() + POST /auth/verify-password.
+// ADDED (earlier): OTP-for-PIN-change flow (send-pin-otp / change-pin).
+// FIX (earlier): login() checks isEmailVerified.
+// FIX (earlier): register() sends the verification email fire-and-forget.
+// ADDED (earlier): register() accepts optional avatarUrl.
+// FIX (earlier): phone OTP security (HMAC-hashed code, randomInt,
 //   constant-time compare, 503 when SMS fails).
-// ADDED (previous pass): real two-factor authentication (email OTP).
+// ADDED (earlier): real two-factor authentication (email OTP).
 //   - POST /auth/2fa/send-otp       — emails a code to enable/disable 2FA
 //   - POST /auth/2fa/enable         — confirm code -> twoFactorEnabled = true
 //   - POST /auth/2fa/disable        — password + code -> twoFactorEnabled = false
@@ -21,14 +21,13 @@
 //   secret and uses `uid` (not `sub`) so it can never pass as an access token.
 //   MailService.send() returns false on failure instead of throwing, so
 //   issueTwoFactorCode() checks the return value and fails loudly.
-// ADDED (previous pass): RESEND EMAIL VERIFICATION.
+// ADDED (earlier): RESEND EMAIL VERIFICATION.
 //   - POST /auth/resend-verification  { email } -> a fresh link is emailed (3 per minute per IP)
 //   - login(): if the password is right but the email is not verified, a fresh link is sent
 //     automatically (at most one per minute) instead of leaving the person stuck.
 //   - A new link makes every older unused link stop working, so only the newest one counts.
 //   - The answer never says whether an email address has an account.
-//
-// ADDED (this pass): AUTHENTICATOR APP (TOTP) AS A SECOND 2FA OPTION.
+// ADDED (earlier): AUTHENTICATOR APP (TOTP) AS A SECOND 2FA OPTION.
 //   - Each user has twoFactorMethod = 'EMAIL' or 'AUTHENTICATOR'. Email 2FA is unchanged.
 //   - GET  /auth/2fa/status                   -> { twoFactorEnabled, twoFactorMethod, backupCodesRemaining }
 //   - POST /auth/2fa/totp/setup   { password } -> { qrDataUrl, manualKey } (secret kept as "pending")
@@ -40,6 +39,14 @@
 //   - Secrets are encrypted (AES-256-GCM, TOTP_ENCRYPTION_KEY). Backup codes are stored as hashes only.
 //   - After 5 wrong 2FA codes in 15 minutes the person must wait.
 //   - Disabling AUTHENTICATOR 2FA needs password + app code (or a backup code). No email is sent.
+//
+// ADDED (this pass): CHANGE PASSWORD (while logged in).
+//   - POST /auth/change-password { currentPassword, newPassword, code? }
+//       * checks the current password (wrong -> 400, NOT 401, so the app does not think the login expired)
+//       * if 2FA is on, also needs a code: app code / backup code (authenticator) or the emailed code (email)
+//       * saves the new password, then logs out every OTHER device (this device's refresh token is kept)
+//   - POST /auth/password/send-otp  -> emails the code for email-2FA users (type 2fa_password)
+//   - Other devices' short-lived access tokens stop working when they expire; their refresh stops at once.
 // ============================================================
 
 import {
@@ -238,7 +245,24 @@ export class RegenerateBackupCodesDto {
   code: string;
 }
 
-type TwoFactorType = '2fa_enable' | '2fa_disable' | '2fa_login';
+// Change password while logged in. `code` is only needed when 2FA is on.
+export class ChangePasswordDto {
+  @IsString()
+  @MinLength(1, { message: 'Enter your current password' })
+  currentPassword: string;
+
+  @IsString()
+  @MinLength(8, { message: 'Password must be at least 8 characters' })
+  @Matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/, { message: 'Password must contain uppercase, lowercase, and a number' })
+  newPassword: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^[A-Za-z0-9\s-]{6,16}$/, { message: 'Enter the 6-digit code or a backup code' })
+  code?: string;
+}
+
+type TwoFactorType = '2fa_enable' | '2fa_disable' | '2fa_login' | '2fa_password';
 
 // A new verification email can be sent at most once per this many milliseconds, per person
 const VERIFY_EMAIL_COOLDOWN_MS = 60 * 1000;
@@ -552,7 +576,7 @@ export class AuthService {
     // MailService.send() returns false on failure instead of throwing.
     let sent = false;
     try {
-      sent = await this.mailService.sendTwoFactorOtp(user.email, user.firstName, code, type);
+      sent = await this.mailService.sendTwoFactorOtp(user.email, user.firstName, code, type as any);
     } catch (err) {
       console.error('[2fa] email send failed:', err);
     }
@@ -1061,6 +1085,72 @@ export class AuthService {
     return argon2.verify(user.passwordHash, password);
   }
 
+  // ── Change password (logged in) ────────────────────────────
+
+  // Email-2FA users: emails the code needed to change the password.
+  // Authenticator users: nothing is sent (they use their app or a backup code).
+  async sendChangePasswordCode(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { twoFactorEnabled: true, twoFactorMethod: true },
+    });
+    if (!user) throw new NotFoundException('User not found');
+    if (!user.twoFactorEnabled) return { required: false };
+    if (user.twoFactorMethod === 'AUTHENTICATOR') {
+      throw new BadRequestException('Use the 6-digit code from your authenticator app (or a backup code).');
+    }
+
+    const email = await this.issueTwoFactorCode(userId, '2fa_password', 10 * 60 * 1000);
+    return { required: true, message: 'Code sent to your email', maskedEmail: this.maskEmail(email) };
+  }
+
+  // Every failure here is a 400 (not 401) on purpose: a 401 would make the web app think
+  // the login expired and sign the person out.
+  async changePassword(userId: string, dto: ChangePasswordDto, currentRefreshToken?: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { passwordHash: true, twoFactorEnabled: true, twoFactorMethod: true },
+    });
+    if (!user?.passwordHash) throw new NotFoundException('User not found');
+
+    const currentOk = await argon2.verify(user.passwordHash, dto.currentPassword);
+    if (!currentOk) throw new BadRequestException('Incorrect current password');
+
+    if (await argon2.verify(user.passwordHash, dto.newPassword)) {
+      throw new BadRequestException('Your new password must be different from the current one');
+    }
+
+    // 2FA on: a code is needed too, so someone holding an unlocked phone cannot change the password
+    if (user.twoFactorEnabled) {
+      if (!dto.code) throw new BadRequestException('Enter your 2FA code to change your password');
+      if (user.twoFactorMethod === 'AUTHENTICATOR') {
+        await this.verifyTotpOrBackup(userId, dto.code);
+      } else {
+        await this.consumeTwoFactorCode(userId, '2fa_password', dto.code);
+      }
+    }
+
+    const passwordHash = await argon2.hash(dto.newPassword, { type: argon2.argon2id, memoryCost: 65536, timeCost: 3 });
+
+    await this.prisma.executeTransaction(async (tx) => {
+      await tx.user.update({ where: { id: userId }, data: { passwordHash } });
+      // log out every OTHER device; this device keeps its session
+      await tx.refreshToken.updateMany({
+        where: {
+          userId, isRevoked: false,
+          ...(currentRefreshToken ? { token: { not: currentRefreshToken } } : {}),
+        },
+        data: { isRevoked: true },
+      });
+    });
+
+    await this.prisma.auditLog.create({
+      data: { actorId: userId, action: 'PASSWORD_CHANGED', entityType: 'User', entityId: userId },
+    }).catch(() => {});
+
+    return { message: 'Password changed. Other devices have been signed out.' };
+  }
+
   async setTransactionPin(userId: string, dto: SetTransactionPinDto) {
     const bcrypt = await import('bcrypt');
     const pinHash = await bcrypt.hash(dto.pin, 10);
@@ -1293,6 +1383,26 @@ export class AuthController {
   @ApiOperation({ summary: 'Reset password with token' })
   resetPassword(@Body() dto: ResetPasswordDto) {
     return this.authService.resetPassword(dto);
+  }
+
+  @Post('password/send-otp')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ long: { ttl: 60000, limit: 5 } })
+  @ApiOperation({ summary: 'Email the 2FA code needed to change the password (email-2FA users)' })
+  sendChangePasswordCode(@Req() req: any) {
+    return this.authService.sendChangePasswordCode(req.user.id);
+  }
+
+  @Post('change-password')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ long: { ttl: 60000, limit: 5 } })
+  @ApiOperation({ summary: 'Change password while logged in (needs the current password, and a 2FA code if 2FA is on)' })
+  changePassword(@Req() req: any, @Body() dto: ChangePasswordDto) {
+    return this.authService.changePassword(req.user.id, dto, req.cookies?.refresh_token);
   }
 
   @Post('verify-password')

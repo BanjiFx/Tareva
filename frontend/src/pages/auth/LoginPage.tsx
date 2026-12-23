@@ -1,3 +1,5 @@
+// UPDATED (this pass): the 2FA method ('EMAIL' or 'AUTHENTICATOR') from the login reply is kept
+// in state and passed to <TwoFactorLoginStep />, which shows the right screen for each.
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useLocation } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
@@ -34,7 +36,7 @@ export default function LoginPage() {
   const [showPass, setShowPass]         = useState(false)
   const [showPinSetup, setShowPinSetup] = useState(false)
   const [pinLoading, setPinLoading]     = useState(false)
-  const [tfa, setTfa] = useState<{ token: string; email?: string } | null>(null)
+  const [tfa, setTfa] = useState<{ token: string; email?: string; method: 'EMAIL' | 'AUTHENTICATOR' } | null>(null)
 
   // the email address that is waiting to be verified (set when sign-in says "verify your email")
   const [needsVerify, setNeedsVerify] = useState<string | null>(null)
@@ -66,7 +68,11 @@ export default function LoginPage() {
       // 2FA on: no session yet. Make sure nothing half-set sits in the store.
       if (payload?.twoFactorRequired) {
         useAuthStore.getState().logout()
-        setTfa({ token: payload.twoFactorToken, email: payload.maskedEmail })
+        setTfa({
+          token: payload.twoFactorToken,
+          email: payload.maskedEmail,
+          method: payload.twoFactorMethod === 'AUTHENTICATOR' ? 'AUTHENTICATOR' : 'EMAIL',
+        })
         return
       }
 
@@ -117,6 +123,7 @@ export default function LoginPage() {
         <TwoFactorLoginStep
           twoFactorToken={tfa.token}
           maskedEmail={tfa.email}
+          twoFactorMethod={tfa.method}
           onBack={() => setTfa(null)}
           onSuccess={finishLogin}
         />

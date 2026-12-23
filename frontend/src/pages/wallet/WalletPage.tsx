@@ -13,6 +13,7 @@ import { Button, Skeleton, Modal, Input, Select } from '@/components/ui'
 import { useWallet, useWalletTransactions, useInitiatePayment } from '@/hooks/useApi'
 import { paymentsApi, authApi, kycApi, walletApi, supportApi } from '@/api/services'
 import api from '@/lib/api'
+import DedicatedAccountCard from '@/components/DedicatedAccountCard'
 import { useUIStore } from '@/stores/uiStore'
 import { useAuthStore } from '@/stores/authStore'
 import type { Transaction } from '@/types'
@@ -946,7 +947,7 @@ export default function WalletPage() {
             ))}
           </motion.section>
         )}
-
+      {!walletLoading && !kycBlocked && <DedicatedAccountCard />}
         {/* Quick operations */}
         <motion.div {...rise(2)}>
           <p className={`${LABEL} mb-2.5`}>Quick operations</p>

@@ -1,6 +1,7 @@
 // ============================================================
 // API SERVICES
 // ============================================================
+// UPDATED (this pass): authApi has getTwoFactorStatus, sendChangePasswordCode and changePassword.
 import api from '@/lib/api'
 import type { User, Group, Contribution, Payout, Wallet, Transaction, Notification, ChatMessage, DashboardSummary, TrendPoint, Insight, ApiResponse } from '@/types'
 
@@ -19,6 +20,13 @@ export const authApi = {
   sendPinChangeOtp: () => api.post('/auth/send-pin-otp'),
   changePinWithOtp: (data: { otp: string; newPin: string }) => api.post('/auth/change-pin', data),
   getMe: () => api.get<User>('/auth/me'),
+  // ── 2FA + change password ──
+  // is 2FA on, which method ('EMAIL' | 'AUTHENTICATOR'), how many backup codes are left
+  getTwoFactorStatus: () => api.get('/auth/2fa/status'),
+  // email-2FA users: emails the code needed to change the password
+  sendChangePasswordCode: () => api.post('/auth/password/send-otp'),
+  // `code` is only needed when 2FA is on (app code, backup code or emailed code)
+  changePassword: (data: { currentPassword: string; newPassword: string; code?: string }) => api.post<{ message: string }>('/auth/change-password', data),
 }
 
 export const usersApi = {

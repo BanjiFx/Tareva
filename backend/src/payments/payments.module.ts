@@ -1,33 +1,16 @@
 // ============================================================
-// PAYMENTS MODULE — Paystack only for now (Flutterwave disabled)
+// PAYMENTS MODULE — Paystack only
 // ============================================================
-// FIX: removed the `processScheduledPayouts` cron and its helper
-// `creditPayoutToWallet`. GroupsService (_executePayoutUnderLock, in
-// groups.module.ts) is the single, correct owner of payout processing.
-//
-// FIX #2: platform fee is read live from the PlatformSetting table on
-// every request (falls back to 1% only if the row is missing).
-//
-// FIX #3: verifyBankAccount() logs and surfaces the real Paystack error.
-//
-// FIX #4 (withdrawals):
-//  - Paystack balance is checked BEFORE the user's wallet is debited.
-//  - A user is only refunded when Paystack CLEARLY rejected the transfer
-//    (4xx). Timeouts / network errors / 5xx leave the withdrawal PENDING
-//    and the webhook or reconciliation cron settles it.
-//  - All refunds go through refundFailedWithdrawal() (idempotent).
-//  - Post-transfer steps can never trigger a refund.
-//  - checkStuckWithdrawals verifies with Paystack instead of blindly
-//    marking withdrawals FAILED.
-//
-// FIX #5 (security):
-//  - Withdrawals REQUIRE the user's 4-digit transaction PIN, verified
-//    against transactionPinHash BEFORE anything else happens.
-//  - Withdrawals can ONLY go to a bank account the user saved in
-//    BankAccountsService (name-matched to their verified identity, with
-//    a security hold on new accounts). Raw bank details typed into the
-//    request are no longer accepted.
-//  - The withdraw endpoint is throttled to slow PIN guessing.
+// - GroupsService (_executePayoutUnderLock, in groups.module.ts) is
+//   the only owner of payout processing.
+// - Platform fee is read live from PlatformSetting (1% if missing).
+// - Withdrawals require the 4-digit transaction PIN and only go to a
+//   bank account the user saved in BankAccountsService.
+// - A user is only refunded when Paystack CLEARLY rejected a transfer.
+//   Unknown outcomes stay PENDING for the webhook or cron to settle.
+// - Platform fee is credited only after the transfer SUCCEEDS.
+// - A payment can only be verified by the user who made it.
+// - Dedicated account numbers live in ./dva.ts
 // ============================================================
 
 import {
@@ -47,12 +30,12 @@ import * as crypto from 'crypto';
 import * as bcrypt from 'bcrypt';              // use the same package your auth service imports ('bcrypt' or 'bcryptjs')
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PrismaService } from '../prisma/prisma.service';
-import { WalletService } from '../wallet/wallet.module';
+import { WalletModule, WalletService } from '../wallet/wallet.module';
 import { JwtAuthGuard } from '../auth/auth.module';
 import { NotificationsService } from '../notifications/notifications.service';
-import { WalletModule } from '../wallet/wallet.module';
 import { BankAccountsModule } from '../bank-accounts/bank-accounts.module';
 import { BankAccountsService } from '../bank-accounts/bank-accounts.service';
+import { DvaService, DvaController } from './dva';
 
 // ── Constants ─────────────────────────────────────────────────
 const DEFAULT_PLATFORM_FEE_PERCENT = 1
@@ -60,9 +43,13 @@ const MIN_WITHDRAWAL_NAIRA  = 500
 const MAX_WITHDRAWAL_NAIRA  = 5_000_000
 
 // ── Fee helpers ───────────────────────────────────────────────
-// Paystack bank transfer fees: ₦10 flat ≤ ₦5k, ₦25 flat above
-function calcPaystackTransferFee(amountNaira: number): number {
-  return amountNaira <= 5_000 ? 10 : 25
+// Paystack transfer fee: ₦10 up to ₦5k, ₦25 up to ₦50k, ₦50 above,
+// plus ₦50 stamp duty on transfers of ₦10,000 or more.
+// `net` is the amount left after the platform fee.
+function calcPaystackTransferFee(net: number): number {
+  const fee = net - 10 <= 5_000 ? 10 : net - 25 <= 50_000 ? 25 : 50
+  const stampDuty = net - fee >= 10_000 ? 50 : 0
+  return fee + stampDuty
 }
 
 function calcPlatformFee(amountNaira: number, platformFeePercent: number): number {
@@ -71,7 +58,7 @@ function calcPlatformFee(amountNaira: number, platformFeePercent: number): numbe
 
 function calcWithdrawalFees(amountNaira: number, platformFeePercent: number) {
   const platformFee     = calcPlatformFee(amountNaira, platformFeePercent)
-  const paystackFee     = calcPaystackTransferFee(amountNaira)
+  const paystackFee     = calcPaystackTransferFee(amountNaira - platformFee)
   const totalFees       = platformFee + paystackFee
   const amountAfterFees = amountNaira - totalFees
   return { platformFee, paystackFee, totalFees, amountAfterFees }
@@ -83,7 +70,6 @@ export class InitiatePaymentDto {
   @IsNumber() @Min(100)
   amount: number
 
-  // Flutterwave temporarily disabled — Paystack only for now
   @IsString() @IsEnum(['paystack'])
   provider: string
 
@@ -96,7 +82,6 @@ export class InitiatePaymentDto {
 
 export class VerifyPaymentDto {
   @IsString() reference: string
-  // Flutterwave temporarily disabled — Paystack only for now
   @IsString() @IsEnum(['paystack']) provider: string
 }
 
@@ -127,9 +112,10 @@ export class PaymentsService {
     private readonly walletService: WalletService,
     private readonly notificationsService: NotificationsService,
     private readonly bankAccounts: BankAccountsService,
+    private readonly dva: DvaService,
   ) {}
 
-    // ── KYC gate ──────────────────────────────────────────────
+  // ── KYC gate ──────────────────────────────────────────────
   private async assertKycVerified(userId: string) {
     const rec = await this.prisma.identityRecord.findUnique({
       where:  { userId },
@@ -190,8 +176,6 @@ export class PaymentsService {
 
   // ── Idempotent refund ─────────────────────────────────────
   // The updateMany is the guard: it only flips PENDING/PROCESSING -> FAILED.
-  // If the withdrawal is already FAILED or COMPLETED, count is 0 and NO
-  // refund happens. Returns true if it refunded, false if already handled.
   private async refundFailedWithdrawal(
     userId: string,
     amountKobo: bigint,
@@ -229,8 +213,7 @@ export class PaymentsService {
   }
 
   // ── Platform fee -> SYSTEM wallet (idempotent) ────────────
-  // Does NOT include the Paystack transfer fee (paid out externally,
-  // not retained revenue).
+  // Does NOT include the Paystack transfer fee.
   private async creditPlatformFee(
     fromUserId: string,
     reference: string,
@@ -245,7 +228,10 @@ export class PaymentsService {
 
       const platformFeeKobo = BigInt(Math.round(platformFeeNaira * 100))
       const systemWallet = await this.prisma.wallet.findUnique({ where: { userId: 'SYSTEM' } })
-      if (!systemWallet) return
+      if (!systemWallet) {
+        this.logger.error(`No SYSTEM wallet — platform fee for ${reference} was not recorded`)
+        return
+      }
 
       await this.prisma.executeTransaction(async (tx) => {
         await tx.wallet.update({ where: { userId: 'SYSTEM' }, data: { balance: { increment: platformFeeKobo } } })
@@ -288,7 +274,7 @@ export class PaymentsService {
 
   // ── Initiate wallet funding ───────────────────────────────
   async initiatePayment(userId: string, dto: InitiatePaymentDto) {
-        await this.assertKycVerified(userId)
+    await this.assertKycVerified(userId)
     const user = await this.prisma.user.findUnique({
       where:  { id: userId },
       select: { email: true, firstName: true, lastName: true },
@@ -296,7 +282,6 @@ export class PaymentsService {
     const amountKobo = Math.round(dto.amount * 100)
     const reference  = `PP-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`
 
-    // Flutterwave temporarily disabled — Paystack only for now
     return this.initiatePaystack(user, amountKobo, reference, dto)
   }
 
@@ -319,34 +304,11 @@ export class PaymentsService {
     }
   }
 
-  // Dormant — Flutterwave disabled, kept here in case it's re-enabled later
-  private async initiateFlutterwave(user: any, amountKobo: number, reference: string, dto: InitiatePaymentDto) {
-    const secretKey = this.configService.get('flutterwave.secretKey')
-    try {
-      const { data } = await axios.post(
-        'https://api.flutterwave.com/v3/payments',
-        {
-          tx_ref: reference, amount: amountKobo / 100, currency: 'NGN',
-          redirect_url: `${this.configService.get('app.frontendUrl')}/payment/verify`,
-          customer:     { email: user.email, name: `${user.firstName} ${user.lastName}` },
-          customizations: { title: 'TAREVA Wallet Funding', logo: '' },
-          meta: { purpose: dto.purpose, groupId: dto.groupId },
-        },
-        { headers: { Authorization: `Bearer ${secretKey}` } },
-      )
-      return { provider: 'flutterwave', reference, authorizationUrl: data.data.link }
-    } catch (err) {
-      this.logger.error('Flutterwave init failed', err.response?.data)
-      throw new BadRequestException('Payment initialization failed')
-    }
-  }
-
   // ── Verify payment after redirect ────────────────────────
   async verifyPayment(userId: string, dto: VerifyPaymentDto) {
     const existing = await this.prisma.paymentRecord.findFirst({ where: { providerRef: dto.reference } })
     if (existing?.verifiedAt) return { status: 'already_processed', message: 'Payment already verified' }
 
-    // Flutterwave temporarily disabled — Paystack only for now
     return this.verifyPaystack(userId, dto.reference)
   }
 
@@ -354,30 +316,20 @@ export class PaymentsService {
     const secretKey = this.configService.get('paystack.secretKey')
     try {
       const { data } = await axios.get(
-        `https://api.paystack.co/transaction/verify/${reference}`,
+        `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
         { headers: { Authorization: `Bearer ${secretKey}` } },
       )
       if (data.data.status !== 'success')
         throw new BadRequestException(`Payment failed: ${data.data.gateway_response}`)
-      return this.creditUserWallet(userId, BigInt(data.data.amount), reference, 'paystack', data.data.metadata, data.data)
-    } catch (err) {
-      if (err instanceof BadRequestException) throw err
-      throw new BadRequestException('Payment verification failed')
-    }
-  }
 
-  // Dormant — Flutterwave disabled, kept here in case it's re-enabled later
-  private async verifyFlutterwave(userId: string, reference: string) {
-    const secretKey = this.configService.get('flutterwave.secretKey')
-    try {
-      const { data } = await axios.get(
-        `https://api.flutterwave.com/v3/transactions/${reference}/verify`,
-        { headers: { Authorization: `Bearer ${secretKey}` } },
-      )
-      if (data.data.status !== 'successful') throw new BadRequestException('Payment not successful')
-      return this.creditUserWallet(userId, BigInt(Math.round(data.data.amount * 100)), reference, 'flutterwave', data.data.meta, data.data)
+      const owner = await this.prisma.user.findUnique({ where: { id: userId }, select: { email: true } })
+      if (data.data.customer.email.toLowerCase() !== owner.email.toLowerCase())
+        throw new BadRequestException('This payment does not belong to you')
+
+      return await this.creditUserWallet(userId, BigInt(data.data.amount), reference, 'paystack', data.data.metadata || undefined, data.data)
     } catch (err) {
       if (err instanceof BadRequestException) throw err
+      this.logger.error(`Payment verification failed for ${reference}`, err.response?.data || err.message)
       throw new BadRequestException('Payment verification failed')
     }
   }
@@ -425,11 +377,7 @@ export class PaymentsService {
   }
 
   // ── WITHDRAWAL: wallet → SAVED bank account ──────────────
-  // 1. Transaction PIN must be correct.
-  // 2. Money can only go to a bank account the user saved (name-matched
-  //    to their verified identity, past its security hold).
-  // Platform fee (live from PlatformSetting) + Paystack transfer fee
-  // are deducted from the amount. User requests ₦X, receives ₦X minus fees.
+  // User requests ₦X and receives ₦X minus platform and Paystack fees.
   async initiateWithdrawal(userId: string, dto: WithdrawDto) {
 
     await this.assertKycVerified(userId)
@@ -487,7 +435,14 @@ export class PaymentsService {
       const freshAvail = fresh.balance - fresh.lockedBalance
       if (freshAvail < amountKobo) throw new BadRequestException('Insufficient balance')
 
-      await tx.wallet.update({ where: { userId }, data: { balance: { decrement: amountKobo } } })
+      // Only debit if the wallet hasn't changed since we read it, so two
+      // requests sent together can't both spend the same money.
+      const debited = await tx.wallet.updateMany({
+        where: { userId, balance: fresh.balance, lockedBalance: fresh.lockedBalance },
+        data:  { balance: { decrement: amountKobo } },
+      })
+      if (debited.count === 0)
+        throw new BadRequestException('Your wallet just changed. Please try again.')
 
       await tx.transaction.create({
         data: {
@@ -510,8 +465,7 @@ export class PaymentsService {
 
     // ── Send the transfer to the saved Paystack recipient ──────
     // Only refund when Paystack CLEARLY rejected it (4xx). A timeout,
-    // network error or 5xx means the money may have gone out, so we must
-    // NOT refund; the webhook or reconciliation cron will settle it.
+    // network error or 5xx means the money may have gone out.
     try {
       const transferRes = await axios.post(
         'https://api.paystack.co/transfer',
@@ -547,15 +501,13 @@ export class PaymentsService {
 
     // ── Post-processing ────────────────────────────────────────
     // Paystack accepted the transfer. Nothing below may EVER trigger a
-    // refund, so each step is isolated and only logs on failure.
+    // refund. The platform fee is credited later, on success.
     try {
       await this.prisma.transaction.updateMany({
         where: { reference, status: 'PENDING' },
         data:  { status: 'PROCESSING' },
       })
     } catch (e) { this.logger.error(`Could not mark ${reference} PROCESSING`, e) }
-
-    await this.creditPlatformFee(userId, reference, fees.platformFee, platformFeePercent)
 
     await this.notificationsService.create({
       userId, type: 'SYSTEM', title: 'Withdrawal in progress',
@@ -635,8 +587,6 @@ export class PaymentsService {
   }
 
   // ── Cron: reconcile stuck withdrawals with Paystack ───────
-  // Instead of blindly marking stuck withdrawals FAILED (which lost the
-  // user's money), ask Paystack what actually happened, then act on it.
   @Cron(CronExpression.EVERY_10_MINUTES)
   async checkStuckWithdrawals() {
     const cutoff = new Date(Date.now() - 30 * 60 * 1000) // older than 30 min
@@ -690,6 +640,10 @@ export class PaymentsService {
       case 'transfer.success':    await this.handlePaystackTransferSuccess(event.data); break
       case 'transfer.failed':
       case 'transfer.reversed':   await this.handlePaystackTransferFailed(event.data); break
+      case 'dedicatedaccount.assign.success':
+      case 'dedicatedaccount.assign.failed':
+      case 'customeridentification.failed':
+        await this.dva.handleEvent(event.event, event.data); break
     }
   }
 
@@ -698,7 +652,7 @@ export class PaymentsService {
     if (existing) return
     const user = await this.prisma.user.findUnique({ where: { email: data.customer.email } })
     if (!user) return
-    await this.creditUserWallet(user.id, BigInt(data.amount), data.reference, 'paystack', data.metadata, data)
+    await this.creditUserWallet(user.id, BigInt(data.amount), data.reference, 'paystack', data.metadata || undefined, data)
   }
 
   private async handlePaystackTransferSuccess(data: any) {
@@ -712,7 +666,6 @@ export class PaymentsService {
       data:  { status: 'COMPLETED' },
     })
 
-    // Covers the case where the request handler never got to credit the fee
     const meta: any = tx.metadata || {}
     await this.creditPlatformFee(tx.userId, tx.reference, Number(meta.platformFee || 0), Number(meta.platformFeePercent || 0))
 
@@ -723,30 +676,14 @@ export class PaymentsService {
     })
   }
 
-  // refundFailedWithdrawal only refunds if the withdrawal is still
-  // PENDING/PROCESSING, so duplicate or late webhooks can't refund twice.
+  // Only refunds if the withdrawal is still PENDING/PROCESSING, so
+  // duplicate or late webhooks can't refund twice.
   private async handlePaystackTransferFailed(data: any) {
     const tx = await this.prisma.transaction.findFirst({
       where: { reference: data.reference, type: 'WITHDRAWAL' },
     })
     if (!tx) return
     await this.refundFailedWithdrawal(tx.userId, tx.amount, tx.reference, data.reason || 'transfer_failed')
-  }
-
-  // ── Flutterwave Webhook ───────────────────────────────────
-  // Dormant — Flutterwave disabled, kept here in case it's re-enabled later.
-  async handleFlutterwaveWebhook(payload: any, signature: string) {
-    const secret      = this.configService.get('flutterwave.webhookSecret')
-    const expectedSig = crypto.createHmac('sha256', secret).update(JSON.stringify(payload)).digest('hex')
-    if (expectedSig !== signature) { this.logger.warn('Invalid Flutterwave webhook signature'); return }
-
-    if (payload.event === 'charge.completed' && payload.data.status === 'successful') {
-      const existing = await this.prisma.paymentRecord.findFirst({ where: { providerRef: payload.data.tx_ref } })
-      if (existing) return
-      const user = await this.prisma.user.findUnique({ where: { email: payload.data.customer.email } })
-      if (!user) return
-      await this.creditUserWallet(user.id, BigInt(Math.round(payload.data.amount * 100)), payload.data.tx_ref, 'flutterwave', payload.data.meta, payload.data)
-    }
   }
 }
 
@@ -808,18 +745,12 @@ export class PaymentsController {
   paystackWebhook(@Req() req: RawBodyRequest<Request>, @Headers('x-paystack-signature') sig: string) {
     return this.paymentsService.handlePaystackWebhook(req.rawBody, sig)
   }
-
-  @Post('webhook/flutterwave')
-  @HttpCode(HttpStatus.OK)
-  flutterwaveWebhook(@Body() payload: any, @Headers('verif-hash') sig: string) {
-    return this.paymentsService.handleFlutterwaveWebhook(payload, sig)
-  }
 }
 
 @Module({
   imports:     [WalletModule, NotificationsModule, BankAccountsModule],
-  controllers: [PaymentsController],
-  providers:   [PaymentsService],
+  controllers: [PaymentsController, DvaController],
+  providers:   [PaymentsService, DvaService],
   exports:     [PaymentsService],
 })
 export class PaymentsModule {}

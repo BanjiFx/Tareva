@@ -212,48 +212,48 @@ enum LeaderboardCategory {
 }
 
 model User {
-  id                  String     @id @default(uuid())
-  email               String     @unique
-  username            String     @unique
-  firstName           String
-  lastName            String
-  phone               String?    @unique
-  avatarUrl           String?
-  bio                 String?
-  role                UserRole   @default(USER)
-  status              UserStatus @default(PENDING_VERIFICATION)
-  isEmailVerified     Boolean    @default(false)
-  isPhoneVerified     Boolean    @default(false)
-  hasTransactionPin   Boolean    @default(false)
-  transactionPinHash  String?
-  pinHash             String?
-  passwordHash        String?
-  googleId            String?    @unique
-  referralCode        String     @unique @default(cuid())
-  referredById        String?
-  reputationScore     Int        @default(100)
-  totalContributed    BigInt     @default(0)
-  totalReceived       BigInt     @default(0)
-  currentStreak       Int        @default(0)
-  longestStreak       Int        @default(0)
+  id                 String     @id @default(uuid())
+  email              String     @unique
+  username           String     @unique
+  firstName          String
+  lastName           String
+  phone              String?    @unique
+  avatarUrl          String?
+  bio                String?
+  role               UserRole   @default(USER)
+  status             UserStatus @default(PENDING_VERIFICATION)
+  isEmailVerified    Boolean    @default(false)
+  isPhoneVerified    Boolean    @default(false)
+  hasTransactionPin  Boolean    @default(false)
+  transactionPinHash String?
+  pinHash            String?
+  passwordHash       String?
+  googleId           String?    @unique
+  referralCode       String     @unique @default(cuid())
+  referredById       String?
+  reputationScore    Int        @default(100)
+  totalContributed   BigInt     @default(0)
+  totalReceived      BigInt     @default(0)
+  currentStreak      Int        @default(0)
+  longestStreak      Int        @default(0)
 
   // profile settings
-  dateOfBirth         DateTime?
-  streetAddress       String?
-  city                String?
-  state               String?
-  postalCode          String?
-  country             String?
-  twoFactorEnabled    Boolean    @default(false)
-  twoFactorMethod     String     @default("EMAIL")
-  totpSecretEncrypted String?
+  dateOfBirth          DateTime?
+  streetAddress        String?
+  city                 String?
+  state                String?
+  postalCode           String?
+  country              String?
+  twoFactorEnabled     Boolean   @default(false)
+  twoFactorMethod      String    @default("EMAIL")
+  totpSecretEncrypted  String?
   totpPendingEncrypted String?
-  totpLastStep        Int?
-  backupCodeHashes    String[]   @default([])
+  totpLastStep         Int?
+  backupCodeHashes     String[]  @default([])
 
-  deletedAt           DateTime?
-  createdAt           DateTime   @default(now())
-  updatedAt           DateTime   @updatedAt
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
 
   wallet              Wallet?
   sessions            Session[]
@@ -285,14 +285,15 @@ model User {
   gracePeriods        GracePeriod[]
   groupAgreements     GroupAgreement[]
   bankAccounts        BankAccount[]
+  dedicatedAccount    DedicatedAccount?
 
   // ── Pay Small Small ──────────────────────────
-  vendorProfile       VendorProfile?
-  vendorApplications  VendorApplication[]
-  ssProducts          SsProduct[]          @relation("SsProductVendor")
-  ssOrdersAsCustomer  SsOrder[]            @relation("SsOrderCustomer")
-  ssOrdersAsVendor    SsOrder[]            @relation("SsOrderVendor")
-  ssChatMessages      SsChatMessage[]
+  vendorProfile      VendorProfile?
+  vendorApplications VendorApplication[]
+  ssProducts         SsProduct[]         @relation("SsProductVendor")
+  ssOrdersAsCustomer SsOrder[]           @relation("SsOrderCustomer")
+  ssOrdersAsVendor   SsOrder[]           @relation("SsOrderVendor")
+  ssChatMessages     SsChatMessage[]
 
   @@index([email])
   @@index([username])
@@ -311,7 +312,7 @@ model Session {
   expiresAt    DateTime
   createdAt    DateTime @default(now())
 
-  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@map("sessions")
@@ -325,7 +326,7 @@ model RefreshToken {
   expiresAt DateTime
   createdAt DateTime @default(now())
 
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([token])
   @@index([userId])
@@ -341,7 +342,7 @@ model VerificationToken {
   usedAt    DateTime?
   createdAt DateTime  @default(now())
 
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([token])
   @@map("verification_tokens")
@@ -355,7 +356,7 @@ model PasswordReset {
   usedAt    DateTime?
   createdAt DateTime  @default(now())
 
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([token])
   @@map("password_resets")
@@ -371,7 +372,7 @@ model LoginAttempt {
   reason    String?
   createdAt DateTime @default(now())
 
-  user      User?    @relation(fields: [userId], references: [id])
+  user User? @relation(fields: [userId], references: [id])
 
   @@index([email])
   @@index([ipAddress])
@@ -388,7 +389,7 @@ model Wallet {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
-  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   transactions       Transaction[]
   walletTransactions WalletTransaction[]
 
@@ -418,8 +419,8 @@ model Transaction {
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
 
-  user          User          @relation(fields: [userId], references: [id])
-  wallet        Wallet        @relation(fields: [walletId], references: [id])
+  user          User           @relation(fields: [userId], references: [id])
+  wallet        Wallet         @relation(fields: [walletId], references: [id])
   paymentRecord PaymentRecord?
 
   @@index([userId])
@@ -884,19 +885,19 @@ model PlatformSetting {
   // Percentages are of the amount the customer has paid so far.
   // Refund: ssRefundFeePercent (10) is deducted; ssRefundVendorSharePercent (3)
   // of that goes to the vendor and the rest (7) to the company.
-  ssRefundFeePercent          Decimal   @default(10) @db.Decimal(5, 2)
-  ssRefundVendorSharePercent  Decimal   @default(3) @db.Decimal(5, 2)
-  ssSaleFeePercent            Decimal   @default(0) @db.Decimal(5, 2)
-  ssRequireAdminApproval      Boolean   @default(true)
-  ssAutoDebitEnabled          Boolean   @default(true)
-  ssGraceHours                Int       @default(48)
-  ssMaxMissedPayments         Int       @default(3)
-  ssReapplyAfterDays          Int       @default(14)
-  ssMaxProductImages          Int       @default(5)
-  ssFrozen                    Boolean   @default(false)
+  ssRefundFeePercent         Decimal @default(10) @db.Decimal(5, 2)
+  ssRefundVendorSharePercent Decimal @default(3) @db.Decimal(5, 2)
+  ssSaleFeePercent           Decimal @default(0) @db.Decimal(5, 2)
+  ssRequireAdminApproval     Boolean @default(true)
+  ssAutoDebitEnabled         Boolean @default(true)
+  ssGraceHours               Int     @default(48)
+  ssMaxMissedPayments        Int     @default(3)
+  ssReapplyAfterDays         Int     @default(14)
+  ssMaxProductImages         Int     @default(5)
+  ssFrozen                   Boolean @default(false)
 
-  updatedById                 String?
-  updatedAt                   DateTime  @updatedAt
+  updatedById String?
+  updatedAt   DateTime @updatedAt
 
   @@map("platform_settings")
 }
@@ -1159,20 +1160,20 @@ enum VendorStatus {
 }
 
 model VendorApplication {
-  id                String                  @id @default(uuid())
-  userId            String
-  status            VendorApplicationStatus @default(DRAFT)
+  id     String                  @id @default(uuid())
+  userId String
+  status VendorApplicationStatus @default(DRAFT)
 
   // business details
-  businessName      String
-  category          String
-  description       String?
-  phone             String?
-  address           String?
-  cacNumber         String?
-  socialLinks       String[]                @default([])
-  bankAccountId     String? // id of the vendor's BankAccount (payout account)
-  acceptedTermsAt   DateTime?
+  businessName    String
+  category        String
+  description     String?
+  phone           String?
+  address         String?
+  cacNumber       String?
+  socialLinks     String[]  @default([])
+  bankAccountId   String? // id of the vendor's BankAccount (payout account)
+  acceptedTermsAt DateTime?
 
   // face scan / KYC result (snapshot taken at check time)
   kycVerifiedName   String?
@@ -1193,8 +1194,8 @@ model VendorApplication {
   submittedAt       DateTime?
   reapplyAfter      DateTime?
 
-  createdAt         DateTime                @default(now())
-  updatedAt         DateTime                @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   user      User              @relation(fields: [userId], references: [id], onDelete: Cascade)
   documents VendorDocument[]
@@ -1293,40 +1294,40 @@ enum SsProductStatus {
 }
 
 model SsProduct {
-  id                     String          @id @default(uuid())
-  referenceNumber        String          @unique
-  vendorId               String
-  name                   String
-  description            String
-  category               String?
-  price                  BigInt
-  images                 String[]        @default([]) // Cloudinary URLs, max 5 (checked in code)
+  id              String   @id @default(uuid())
+  referenceNumber String   @unique
+  vendorId        String
+  name            String
+  description     String
+  category        String?
+  price           BigInt
+  images          String[] @default([]) // Cloudinary URLs, max 5 (checked in code)
 
   // stock: available = totalStock - reservedCount - soldCount
-  totalStock             Int
-  reservedCount          Int             @default(0)
-  soldCount              Int             @default(0)
+  totalStock    Int
+  reservedCount Int @default(0)
+  soldCount     Int @default(0)
 
   // vendor-chosen payment options
-  minDepositPercent      Int             @default(10)
-  allowedFrequencies     SsFrequency[]   @default([])
-  customIntervalDays     Int[]           @default([]) // used when CUSTOM is allowed, e.g. [2, 14]
-  paymentDeadlineDays    Int // longest time a customer has to finish paying
+  minDepositPercent   Int           @default(10)
+  allowedFrequencies  SsFrequency[] @default([])
+  customIntervalDays  Int[]         @default([]) // used when CUSTOM is allowed, e.g. [2, 14]
+  paymentDeadlineDays Int // longest time a customer has to finish paying
 
   // vendor-chosen refund and payout rules
-  refundThresholdPercent Int             @default(0) // customer can refund below this % paid (0 = no refunds)
-  payoutMode             SsPayoutMode    @default(ON_FULL_PAYMENT)
+  refundThresholdPercent Int          @default(0) // customer can refund below this % paid (0 = no refunds)
+  payoutMode             SsPayoutMode @default(ON_FULL_PAYMENT)
   payoutPercent          Int? // used when AT_PERCENT; must be >= refundThresholdPercent (checked in code)
 
-  status                 SsProductStatus @default(ACTIVE)
-  isFlagged              Boolean         @default(false)
-  createdAt              DateTime        @default(now())
-  updatedAt              DateTime        @updatedAt
+  status    SsProductStatus @default(ACTIVE)
+  isFlagged Boolean         @default(false)
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
 
-  vendor    User         @relation("SsProductVendor", fields: [vendorId], references: [id])
-  orders    SsOrder[]
-  stockLogs SsStockLog[]
-  notes     SsNote[]
+  vendor      User           @relation("SsProductVendor", fields: [vendorId], references: [id])
+  orders      SsOrder[]
+  stockLogs   SsStockLog[]
+  notes       SsNote[]
   chatThreads SsChatThread[]
 
   @@index([vendorId])
@@ -1379,87 +1380,87 @@ enum SsFulfillment {
 }
 
 model SsOrder {
-  id                       String        @id @default(uuid())
-  orderNumber              String        @unique
-  productId                String
-  customerId               String
-  vendorId                 String
-  status                   SsOrderStatus @default(ACTIVE)
-  deliveryLockedAmount     BigInt        @default(0)
+  id                   String        @id @default(uuid())
+  orderNumber          String        @unique
+  productId            String
+  customerId           String
+  vendorId             String
+  status               SsOrderStatus @default(ACTIVE)
+  deliveryLockedAmount BigInt        @default(0)
 
   // money (kobo)
-  totalPrice               BigInt
-  depositAmount            BigInt
-  amountPaid               BigInt        @default(0)
-  escrowBalance            BigInt        @default(0) // money held by the company for this order
+  totalPrice    BigInt
+  depositAmount BigInt
+  amountPaid    BigInt @default(0)
+  escrowBalance BigInt @default(0) // money held by the company for this order
 
   // plan
-  paymentMode              SsPaymentMode @default(MANUAL)
-  frequency                SsFrequency
-  intervalDays             Int
-  durationDays             Int
-  installmentCount         Int
-  installmentAmount        BigInt
-  startedAt                DateTime      @default(now())
-  deadlineAt               DateTime
-  nextDueDate              DateTime?
-  missedCount              Int           @default(0)
-  graceExpiresAt           DateTime?
+  paymentMode       SsPaymentMode @default(MANUAL)
+  frequency         SsFrequency
+  intervalDays      Int
+  durationDays      Int
+  installmentCount  Int
+  installmentAmount BigInt
+  startedAt         DateTime      @default(now())
+  deadlineAt        DateTime
+  nextDueDate       DateTime?
+  missedCount       Int           @default(0)
+  graceExpiresAt    DateTime?
 
   // terms copied from the product and settings when the plan starts,
   // so later edits by the vendor or admin never change an existing plan
   refundThresholdPercent   Int
   payoutMode               SsPayoutMode
   payoutPercent            Int?
-  refundFeePercent         Decimal       @db.Decimal(5, 2)
-  refundVendorSharePercent Decimal       @db.Decimal(5, 2)
+  refundFeePercent         Decimal      @db.Decimal(5, 2)
+  refundVendorSharePercent Decimal      @db.Decimal(5, 2)
 
   // payout state
-  payoutReleased           Boolean       @default(false)
-  payoutReleasedAt         DateTime?
+  payoutReleased   Boolean   @default(false)
+  payoutReleasedAt DateTime?
 
-  completedAt              DateTime?
-  refundedAt               DateTime?
-  defaultedAt              DateTime?
-  cancelledReason          String?
+  completedAt     DateTime?
+  refundedAt      DateTime?
+  defaultedAt     DateTime?
+  cancelledReason String?
 
   // delivery, after the customer has finished paying
-  fulfillmentStatus        SsFulfillment @default(PENDING)
-  dispatchedAt             DateTime?
-  courier                  String?
-  trackingNumber           String?
-  dispatchNote             String?
-  deliveredAt              DateTime?
+  fulfillmentStatus SsFulfillment @default(PENDING)
+  dispatchedAt      DateTime?
+  courier           String?
+  trackingNumber    String?
+  dispatchNote      String?
+  deliveredAt       DateTime?
 
   // where to deliver (the customer fills this in) and the GIG Logistics booking
-  deliveryName             String?
-  deliveryPhone            String?
-  deliveryAddress          String?
-  deliveryCity             String?
-  deliveryState            String?
-  deliveryFee              BigInt? // what GIG charges (kobo)
-  deliveryCompanyFee       BigInt? // our 2% on top (kobo)
-  gigWaybill               String?
-  gigStatus                String?
-  gigSimulated             Boolean       @default(false)
-  deliveryMethod           String? // DELIVERY (GIG brings it) or PICKUP (customer collects from the vendor)
-  deliveryOptionId         String?
-  deliveryCarrier          String?
-  deliveryLat              Float?
-  deliveryLng              Float?
-  pickupLocation           String?
-  createdAt                DateTime      @default(now())
-  updatedAt                DateTime      @updatedAt
+  deliveryName       String?
+  deliveryPhone      String?
+  deliveryAddress    String?
+  deliveryCity       String?
+  deliveryState      String?
+  deliveryFee        BigInt? // what GIG charges (kobo)
+  deliveryCompanyFee BigInt? // our 2% on top (kobo)
+  gigWaybill         String?
+  gigStatus          String?
+  gigSimulated       Boolean  @default(false)
+  deliveryMethod     String? // DELIVERY (GIG brings it) or PICKUP (customer collects from the vendor)
+  deliveryOptionId   String?
+  deliveryCarrier    String?
+  deliveryLat        Float?
+  deliveryLng        Float?
+  pickupLocation     String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
 
-  product      SsProduct       @relation(fields: [productId], references: [id])
-  customer     User            @relation("SsOrderCustomer", fields: [customerId], references: [id])
-  vendor       User            @relation("SsOrderVendor", fields: [vendorId], references: [id])
-  installments SsInstallment[]
-  payments     SsPayment[]
-  refund       SsRefund?
+  product       SsProduct       @relation(fields: [productId], references: [id])
+  customer      User            @relation("SsOrderCustomer", fields: [customerId], references: [id])
+  vendor        User            @relation("SsOrderVendor", fields: [vendorId], references: [id])
+  installments  SsInstallment[]
+  payments      SsPayment[]
+  refund        SsRefund?
   ledgerEntries SsLedgerEntry[]
-  notes        SsNote[]
-  chatThread   SsChatThread?
+  notes         SsNote[]
+  chatThread    SsChatThread?
 
   @@index([customerId])
   @@index([vendorId])
@@ -1675,4 +1676,31 @@ model CompanyExpense {
   @@index([status])
   @@index([createdAt])
   @@map("company_expenses")
+}
+
+// add at the bottom
+model DedicatedAccount {
+  id            String   @id @default(uuid())
+  userId        String   @unique
+  accountNumber String   @unique
+  accountName   String
+  bankName      String
+  createdAt     DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("dedicated_accounts")
+}
+
+model waitlist {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  created_at        DateTime  @default(now()) @db.Timestamptz(6)
+  name              String
+  email             String?   @unique
+  phone             String?   @unique
+  interests         String[]  @default([])
+  source            String?
+  notified_at       DateTime? @db.Timestamptz(6)
+  unsubscribed      Boolean   @default(false)
+  unsubscribe_token String    @unique(map: "waitlist_unsub_token_idx") @default(dbgenerated("gen_random_uuid()")) @db.Uuid
 }

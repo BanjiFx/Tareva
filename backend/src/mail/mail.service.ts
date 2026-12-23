@@ -19,7 +19,11 @@
 // NEW: sendWaitlistLaunch(to, firstName, subject, message, unsubscribeUrl):
 // the "we have launched" email for people on the waitlist. Always has an unsubscribe link.
 //
-// FIX (this pass): FRONTEND_URL may hold SEVERAL website addresses separated by commas
+// UPDATED (this pass): sendTwoFactorOtp() now knows the '2fa_password' type, used when a logged-in
+// person changes their password and has email 2FA on. It has its own title, text, warning and
+// subject ("Confirm your password change"), instead of falling back to the "login code" wording.
+//
+// FIX (earlier): FRONTEND_URL may hold SEVERAL website addresses separated by commas
 // (the backend uses the whole list for CORS). Links in emails must use only the FIRST one,
 // otherwise a link looked like "https://a.app,https://b.app/verify-email?token=..." and led to a dead page.
 //
@@ -275,24 +279,35 @@ export class MailService {
   }
 
   // 6-digit code for two-factor authentication.
-  // type: '2fa_login' | '2fa_enable' | '2fa_disable'
+  // type: '2fa_login' | '2fa_enable' | '2fa_disable' | '2fa_password'
+  //   2fa_password = confirming a password change while logged in (email-2FA users)
   async sendTwoFactorOtp(to: string, firstName: string, code: string, type: string): Promise<boolean> {
     const isLogin = type === '2fa_login';
+    const isPassword = type === '2fa_password';
     const minutes = isLogin ? 5 : 10;
 
     const title =
       type === '2fa_enable'  ? 'Turn on two-factor authentication' :
       type === '2fa_disable' ? 'Turn off two-factor authentication' :
+      isPassword             ? 'Confirm your password change' :
                                'Your login code';
 
     const intro =
       type === '2fa_enable'  ? 'Use the code below to turn on two-factor authentication for your account.' :
       type === '2fa_disable' ? 'Use the code below to turn off two-factor authentication for your account.' :
+      isPassword             ? 'Use the code below to confirm changing the password on your account.' :
                                'Use the code below to finish signing in to your account.';
 
-    const warning = isLogin
-      ? `If this wasn't you, someone may know your password. Change it right away.`
-      : `If you didn't request this, ignore this email — your security settings won't change without this code.`;
+    const warning =
+      isLogin
+        ? `If this wasn't you, someone may know your password. Change it right away.`
+      : isPassword
+        ? `If you didn't request this, someone may be using your account. Your password won't change without this code, but contact ${this.appName} support right away.`
+        : `If you didn't request this, ignore this email — your security settings won't change without this code.`;
+
+    const subject = isPassword
+      ? `Your ${this.appName} password change code`
+      : `Your ${this.appName} verification code`;
 
     const html = this.emailWrapper(`
       <h2 style="font-size: 22px; font-weight: 700; color: #1a1a1a; margin-bottom: 8px;">${title}</h2>
@@ -314,7 +329,7 @@ export class MailService {
       </p>
     `);
 
-    return this.send(to, `Your ${this.appName} verification code`, html, `2FA CODE (${type}): ${code}`);
+    return this.send(to, subject, html, `2FA CODE (${type}): ${code}`);
   }
 
   // Security alert when a bank account is added, removed, or set as default.

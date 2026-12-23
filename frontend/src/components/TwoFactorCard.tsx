@@ -8,6 +8,11 @@
 // Extras:       authenticator users can get new backup codes.
 //               email users can switch to the authenticator app.
 // Props are the same as before, so ProfilePage.tsx does not change.
+//
+// UPDATED (this pass): MOBILE FIXES
+//   - The two method buttons now wrap their text (the old button style never wrapped).
+//   - The popup scrolls when it is taller than the screen (QR step on a phone).
+//   - Inputs are 16px on small screens so iPhone Safari does not zoom in on tap.
 
 import { useState, useEffect } from 'react'
 import { createPortal } from 'react-dom'
@@ -60,6 +65,36 @@ const TITLES: Record<Mode, string> = {
   'disable-totp': 'Turn off 2FA',
   'regen': 'New backup codes',
 }
+
+// The method buttons: the shared .ps-ghost style never wraps text, so wrapping is forced here
+const OPTION_STYLE: React.CSSProperties = {
+  display: 'block',
+  width: '100%',
+  textAlign: 'left',
+  padding: '14px 16px',
+  whiteSpace: 'normal',
+  overflowWrap: 'anywhere',
+  lineHeight: 1.4,
+}
+const OPTION_TEXT: React.CSSProperties = {
+  display: 'block',
+  fontSize: 11,
+  color: '#6B7280',
+  fontWeight: 400,
+  marginTop: 2,
+  whiteSpace: 'normal',
+}
+
+// Makes the popup usable on phones (scrolls if too tall, no iOS zoom on inputs)
+const MOBILE_CSS = `
+  .tfa-modal { max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .tfa-modal .pp-modal-hd { position: sticky; top: 0; background: #fff; z-index: 1; }
+  .tfa-modal .ps-ghost { white-space: normal; }
+  @media (max-width: 480px) {
+    .tfa-modal input { font-size: 16px; }
+    .tfa-modal .pp-modal-form { padding: 16px; }
+  }
+`
 
 export default function TwoFactorCard({ enabled, onChange }: { enabled: boolean; onChange: (v: boolean) => void }) {
   const [status, setStatus] = useState<Status | null>(null)
@@ -265,7 +300,8 @@ export default function TwoFactorCard({ enabled, onChange }: { enabled: boolean;
 
       {open && createPortal(
         <div className="pp-overlay" onClick={close}>
-          <div className="pp-modal" onClick={e => e.stopPropagation()}>
+          <style>{MOBILE_CSS}</style>
+          <div className="pp-modal tfa-modal" onClick={e => e.stopPropagation()}>
             <div className="pp-modal-hd">
               <span className="pp-modal-title">{TITLES[mode]}</span>
               <button type="button" className="pp-modal-x" onClick={close}>✕</button>
@@ -275,13 +311,13 @@ export default function TwoFactorCard({ enabled, onChange }: { enabled: boolean;
             {mode === 'choose' && (
               <div className="pp-modal-form">
                 <p className="ps-tiny" style={{ fontSize: 12 }}>How do you want to get your login code?</p>
-                <button type="button" className="ps-ghost" style={{ textAlign: 'left', padding: '14px 16px' }} onClick={chooseAuthenticator}>
+                <button type="button" className="ps-ghost" style={OPTION_STYLE} onClick={chooseAuthenticator}>
                   <strong style={{ fontSize: 13, display: 'block' }}>Authenticator app (recommended)</strong>
-                  <span style={{ fontSize: 11, color: '#6B7280', fontWeight: 400 }}>Google Authenticator, Microsoft Authenticator, Authy. Works without network.</span>
+                  <span style={OPTION_TEXT}>Google Authenticator, Microsoft Authenticator or Authy. Works without network.</span>
                 </button>
-                <button type="button" className="ps-ghost" style={{ textAlign: 'left', padding: '14px 16px' }} onClick={chooseEmail}>
+                <button type="button" className="ps-ghost" style={OPTION_STYLE} onClick={chooseEmail}>
                   <strong style={{ fontSize: 13, display: 'block' }}>Email code</strong>
-                  <span style={{ fontSize: 11, color: '#6B7280', fontWeight: 400 }}>We email you a 6-digit code every time you log in.</span>
+                  <span style={OPTION_TEXT}>We email you a 6-digit code every time you log in.</span>
                 </button>
               </div>
             )}
@@ -336,7 +372,7 @@ export default function TwoFactorCard({ enabled, onChange }: { enabled: boolean;
                 {qr && (
                   <div style={{ display: 'flex', justifyContent: 'center' }}>
                     <img src={qr} alt="QR code for your authenticator app" width={200} height={200}
-                      style={{ background: '#fff', border: '1px solid #E5E7EB', borderRadius: 10, padding: 6 }} />
+                      style={{ width: 200, height: 200, maxWidth: '100%', background: '#fff', border: '1px solid #E5E7EB', borderRadius: 10, padding: 6 }} />
                   </div>
                 )}
                 {prettyKey && (
