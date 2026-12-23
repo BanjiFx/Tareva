@@ -24,11 +24,50 @@ export class DvaService {
     private readonly notifications: NotificationsService,
   ) {}
 
-  get(userId: string) {
-    return this.prisma.dedicatedAccount.findUnique({
+  async get(userId: string) {
+    const saved = await this.prisma.dedicatedAccount.findUnique({
       where: { userId },
       select: { accountNumber: true, accountName: true, bankName: true },
     });
+    if (saved) return saved;
+
+    // Nothing saved yet (e.g. the webhook never arrived), so ask Paystack
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
+    try {
+      const { data } = await axios.get(
+        `https://api.paystack.co/customer/${encodeURIComponent(user.email)}`,
+        { headers: { Authorization: `Bearer ${this.config.get('paystack.secretKey')}` }, timeout: 15000 },
+      );
+      let a = data.data?.dedicated_account;
+
+      // Second place to look: Paystack's list of dedicated accounts
+      if (!a?.account_number && data.data?.id) {
+        const list = await axios.get(
+          `https://api.paystack.co/dedicated_account?active=true&customer=${data.data.id}`,
+          { headers: { Authorization: `Bearer ${this.config.get('paystack.secretKey')}` }, timeout: 15000 },
+        );
+        a = list.data.data?.[0];
+      }
+      if (!a?.account_number) {
+        console.warn('[DvaService] Paystack returned no account for this customer');
+        return null;
+      }
+
+      const details = {
+        accountNumber: a.account_number,
+        accountName: a.account_name,
+        bankName: a.bank.name,
+      };
+      await this.prisma.dedicatedAccount.upsert({
+        where: { userId },
+        create: { userId, ...details },
+        update: details,
+      });
+      return details;
+    } catch (err) {
+      console.warn('[DvaService] Could not fetch account:', err.response?.data?.message || err.message);
+      return null;
+    }
   }
 
   async create(userId: string, dto: CreateDvaDto) {
