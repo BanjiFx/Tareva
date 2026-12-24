@@ -424,12 +424,7 @@ export class PaymentsService {
     // ── Paystack balance pre-check (before touching the user's wallet) ──
     const paystackBalance = await this.getPaystackBalanceKobo()
     const requiredKobo = amountAfterKobo + BigInt(fees.paystackFee * 100)
-    if (paystackBalance !== null && paystackBalance < requiredKobo) {
-      this.logger.error(
-        `LOW PAYSTACK BALANCE: need ₦${Number(requiredKobo) / 100}, have ₦${Number(paystackBalance) / 100}. Top up now.`,
-      )
-      throw new BadRequestException('Withdrawals are temporarily unavailable. Please try again later.')
-    }
+    const queueIt = paystackBalance !== null && paystackBalance < requiredKobo
 
     const secretKey = this.configService.get('paystack.secretKey')
     const reference = `WD-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`
@@ -456,6 +451,7 @@ export class PaymentsService {
           balanceBefore: fresh.balance, balanceAfter: fresh.balance - amountKobo,
           reference, description: `Withdrawal to ${recipient.accountName} (••••${recipient.last4})`,
           metadata: {
+            queued: queueIt, recipientCode: recipient.recipientCode,
             accountLast4:    recipient.last4,
             bankCode:        savedRow?.bankCode,
             bankName:        savedRow?.bankName,
@@ -471,6 +467,8 @@ export class PaymentsService {
     // ── Send the transfer to the saved Paystack recipient ──────
     // Only refund when Paystack CLEARLY rejected it (4xx). A timeout,
     // network error or 5xx means the money may have gone out.
+    if (queueIt) return this.queuedResponse(userId, reference, amountNaira, fees)
+
     try {
       const transferRes = await axios.post(
         'https://api.paystack.co/transfer',
@@ -487,6 +485,11 @@ export class PaymentsService {
       }
     } catch (err) {
       if (err instanceof BadRequestException) throw err
+
+      if (this.isLowBalance(err)) {
+        await this.requeue(reference)
+        return this.queuedResponse(userId, reference, amountNaira, fees)
+      }
 
       const httpStatus = err.response?.status
       const definitelyRejected = httpStatus >= 400 && httpStatus < 500
@@ -592,6 +595,75 @@ export class PaymentsService {
   }
 
   // ── Cron: reconcile stuck withdrawals with Paystack ───────
+  private isLowBalance(err: any): boolean {
+    const d = err.response?.data
+    return d?.code === 'insufficient_balance' || /balance is not enough/i.test(d?.message || '')
+  }
+
+  private async requeue(reference: string) {
+    const tx = await this.prisma.transaction.findFirst({ where: { reference, type: 'WITHDRAWAL' } })
+    await this.prisma.transaction.updateMany({
+      where: { id: tx.id, status: { in: ['PENDING', 'PROCESSING'] } },
+      data:  { status: 'PENDING', metadata: { ...(tx.metadata as any), queued: true } },
+    })
+  }
+
+  private async queuedResponse(userId: string, reference: string, amountNaira: number, fees: any) {
+    const message = 'Withdrawal pending. It can take up to 2 working days.'
+    await this.notificationsService.create({
+      userId, type: 'SYSTEM', title: 'Withdrawal pending', body: message, data: { reference },
+    }).catch((e) => this.logger.error('Queue notification failed', e))
+    this.logger.warn('LOW PAYSTACK BALANCE: queued ' + reference + '. Top up now.')
+    return {
+      success: true, reference, amountRequested: amountNaira,
+      platformFee: fees.platformFee, paystackFee: fees.paystackFee,
+      amountSent: fees.amountAfterFees, message,
+    }
+  }
+
+  @Cron(CronExpression.EVERY_10_MINUTES)
+  async sendQueuedWithdrawals() {
+    const settings = await this.prisma.platformSetting.findFirst({ select: { withdrawalsFrozen: true } })
+    if (settings?.withdrawalsFrozen) return
+
+    const pending = await this.prisma.transaction.findMany({
+      where: { type: 'WITHDRAWAL', status: 'PENDING' }, orderBy: { createdAt: 'asc' },
+    })
+    const secretKey = this.configService.get('paystack.secretKey')
+
+    for (const tx of pending) {
+      const meta: any = tx.metadata || {}
+      if (!meta.queued) continue
+
+      const balance = await this.getPaystackBalanceKobo()
+      const need = BigInt(Math.round((meta.amountAfterFees + meta.paystackFee) * 100))
+      if (balance === null || balance < need) continue
+
+      // Claim it first so it can never be sent twice
+      const claimed = await this.prisma.transaction.updateMany({
+        where: { id: tx.id, status: 'PENDING' },
+        data:  { status: 'PROCESSING', metadata: { ...meta, queued: false, sentAt: new Date().toISOString() } },
+      })
+      if (claimed.count === 0) continue
+
+      try {
+        const res = await axios.post(
+          'https://api.paystack.co/transfer',
+          { source: 'balance', amount: Math.round(meta.amountAfterFees * 100), recipient: meta.recipientCode, reason: 'TAREVA withdrawal', reference: tx.reference },
+          { headers: { Authorization: 'Bearer ' + secretKey }, timeout: 30000 },
+        )
+        if (res.data?.data?.status === 'otp')
+          await this.refundFailedWithdrawal(tx.userId, tx.amount, tx.reference, 'paystack_otp_required')
+      } catch (err) {
+        const status = err.response?.status
+        if (this.isLowBalance(err) || status === 429) await this.requeue(tx.reference)
+        else if (status >= 400 && status < 500)
+          await this.refundFailedWithdrawal(tx.userId, tx.amount, tx.reference, 'transfer_rejected')
+        else this.logger.error('Queued transfer outcome unknown: ' + tx.reference, err.message)
+      }
+    }
+  }
+
   @Cron(CronExpression.EVERY_10_MINUTES)
   async checkStuckWithdrawals() {
     const cutoff = new Date(Date.now() - 30 * 60 * 1000) // older than 30 min
@@ -601,6 +673,8 @@ export class PaymentsService {
     const secretKey = this.configService.get('paystack.secretKey')
 
     for (const tx of stuck) {
+      const m: any = tx.metadata || {}
+      if (m.queued || (m.sentAt && new Date(m.sentAt) > cutoff)) continue
       try {
         const { data } = await axios.get(
           `https://api.paystack.co/transfer/verify/${tx.reference}`,
