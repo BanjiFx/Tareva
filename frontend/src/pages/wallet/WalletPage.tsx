@@ -589,7 +589,7 @@ function WithdrawModal({ open, onClose, onSuccess }: { open: boolean; onClose: (
     try {
       // 60s timeout: the backend can take 15–20s while it talks to Paystack.
       await api.post('/payments/withdraw', { amount: amountNum, accountId, transactionPin: pin }, { timeout: 60000 })
-      showToast('Withdrawal initiated — funds on the way', 'success')
+      showToast('Withdrawal received. It can take up to 2 working days.', 'success')
       handleClose(); onSuccess()
     } catch (e: any) {
       if (e?.code === 'ECONNABORTED') {
@@ -708,7 +708,7 @@ function WithdrawModal({ open, onClose, onSuccess }: { open: boolean; onClose: (
             </div>
           )}
 
-          <p className="text-[12px] text-mist">Funds typically arrive within 5 minutes. This cannot be undone.</p>
+          <p className="text-[12px] text-mist">Withdrawals usually arrive within minutes, but can take up to 2 working days. This cannot be undone.</p>
         </div>
       )}
     </Modal>

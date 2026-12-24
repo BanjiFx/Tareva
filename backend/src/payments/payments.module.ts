@@ -516,7 +516,7 @@ export class PaymentsService {
 
     await this.notificationsService.create({
       userId, type: 'SYSTEM', title: 'Withdrawal in progress',
-      body: `₦${fees.amountAfterFees.toLocaleString()} is being sent to your bank. This usually takes a few minutes.`,
+      body: `₦${fees.amountAfterFees.toLocaleString()} is being sent to your bank. It can take up to 2 working days.`,
       data: { amount: fees.amountAfterFees, reference },
     }).catch((e) => this.logger.error('Withdrawal notification failed', e))
 
