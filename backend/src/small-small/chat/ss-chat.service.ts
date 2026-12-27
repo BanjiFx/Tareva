@@ -265,11 +265,11 @@ export class SsChatService {
     });
     await this.prisma.ssChatThread.update({ where: { id: threadId }, data: { lastMessageAt: msg.createdAt } });
 
-    // Tell the other person (app + email) once per burst of messages
+    // Tell the other person in the app (live socket + phone notification) once per burst of messages.
+    // Chat emails are disabled to avoid unnecessary email/Gmail costs; email is reserved for
+    // security & account events (2FA, verification, password reset, PIN OTP, bank alerts).
     const newBurst = !prev || prev.senderId !== userId || Date.now() - prev.createdAt.getTime() > NOTIFY_GAP_MS;
     if (newBurst) {
-      // the link opens this exact conversation on the Messages page
-      const path = `/messages?thread=${threadId}`;
       const preview = text.length > 80 ? text.slice(0, 80) + '…' : text;
       try {
         const payload: any = {
@@ -281,13 +281,6 @@ export class SsChatService {
         await this.notifications.create(payload);
       } catch (err: any) {
         this.logger.warn(`Chat notification failed: ${err?.message}`);
-      }
-      try {
-        if (ctx.otherUser?.email) {
-          await this.mail.sendNewChatMessage(ctx.otherUser.email, ctx.otherUser.firstName || '', ctx.myName, ctx.productName, text, path);
-        }
-      } catch (err: any) {
-        this.logger.warn(`Chat email failed: ${err?.message}`);
       }
     }
 

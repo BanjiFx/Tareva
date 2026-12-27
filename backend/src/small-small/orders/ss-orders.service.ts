@@ -79,12 +79,9 @@ export type NotifyEvent = {
   email?: boolean; // also send this one by email (the types in EMAIL_TYPES are emailed without this flag)
 };
 
-// These Pay Small Small events are also sent to the person's email, not only shown in the app
-const EMAIL_TYPES = new Set([
-  'SS_PLAN_STARTED', 'SS_PLAN_COMPLETED', 'SS_VENDOR_PAYOUT', 'SS_ORDER_DISPATCHED', 'SS_ORDER_DELIVERED',
-  'SS_REFUND_PROCESSED', 'SS_REFUND_VENDOR', 'SS_ORDER_DEFAULTED', 'SS_PAYMENT_MISSED',
-  'SS_AUTO_DEBIT_FAILED', 'SS_GRACE_STARTED', 'SS_PAYMENT_REMINDER',
-]);
+// All Pay Small Small events are delivered via in-app + live socket notifications only.
+// Email is reserved strictly for account security (2FA, verification, password reset, PIN OTP, bank alerts).
+const EMAIL_TYPES = new Set<string>([]);
 
 // THE RULES for a plan the customer has finished paying (also shown to vendors when they apply):
 //   - the money stays in escrow until the customer confirms delivery, or the safety timer runs out
@@ -167,10 +164,7 @@ export class SsOrdersService {
       } catch (err: any) {
         this.logger.warn(`Notification failed (${e.type}): ${err?.message}`);
       }
-      // the important ones also go to the person's email. This never waits and never throws.
-      if (e.email || EMAIL_TYPES.has(e.type)) {
-        this.emailEvent(e).catch((err: any) => this.logger.warn(`Email failed (${e.type}): ${err?.message}`));
-      }
+      // App notification only — email disabled to avoid unnecessary email/Gmail costs.
     }
   }
 
