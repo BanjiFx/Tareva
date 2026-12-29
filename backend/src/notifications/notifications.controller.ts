@@ -1,7 +1,10 @@
 import {
+  Body,
   Controller,
+  Delete,
   Get,
   Patch,
+  Post,
   Param,
   Query,
   Req,
@@ -15,8 +18,21 @@ import {
 } from '@nestjs/swagger';
 
 import { AuthGuard } from '@nestjs/passport';
+import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 
 import { NotificationsService } from './notifications.service';
+
+class DeviceTokenDto {
+  @IsString()
+  @MinLength(20)
+  @MaxLength(4096)
+  token: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  platform?: string;
+}
 
 @ApiTags('Notifications')
 @Controller('notifications')
@@ -40,6 +56,43 @@ export class NotificationsController {
       +page,
       +limit,
       Boolean(unreadOnly),
+    );
+  }
+
+  @Post('device-token')
+  @ApiOperation({ summary: 'Register an Android/iOS FCM token for closed-app push notifications' })
+  registerDeviceToken(
+    @Req() req: any,
+    @Body() dto: DeviceTokenDto,
+  ) {
+    return this.notificationsService.registerDeviceToken(
+      req.user.id,
+      dto.token,
+      dto.platform || 'ANDROID',
+    );
+  }
+
+  @Delete('device-token')
+  @ApiOperation({ summary: 'Remove an FCM token on logout so the device stops receiving account alerts' })
+  unregisterDeviceToken(
+    @Req() req: any,
+    @Body() dto: DeviceTokenDto,
+  ) {
+    return this.notificationsService.unregisterDeviceToken(
+      req.user.id,
+      dto.token,
+    );
+  }
+
+  @Post('device-token/remove')
+  @ApiOperation({ summary: 'Remove an FCM token on logout (POST fallback)' })
+  removeDeviceToken(
+    @Req() req: any,
+    @Body() dto: DeviceTokenDto,
+  ) {
+    return this.notificationsService.unregisterDeviceToken(
+      req.user.id,
+      dto.token,
     );
   }
 

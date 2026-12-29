@@ -15,6 +15,7 @@ import { ConfigService } from '@nestjs/config';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { AuthGuard } from '@nestjs/passport';
 import { Resend } from 'resend';
+import * as admin from 'firebase-admin';
 import { PrismaService } from '../prisma/prisma.service';
 
 interface CreateNotificationParams {
@@ -34,12 +35,188 @@ export class NotificationsService {
   private readonly logger  = new Logger(NotificationsService.name);
   private readonly resend: Resend;
   private socketServer: any;
+  private fcmReady = false;
+  private fcmWarned = false;
+  private tokenTableReady = false;
 
   constructor(
     private readonly prisma:         PrismaService,
     private readonly configService:  ConfigService,
   ) {
     this.resend = new Resend(this.configService.get('resend.apiKey'));
+    this.initFirebaseAdmin();
+  }
+
+  private initFirebaseAdmin() {
+    if (admin.apps.length > 0) {
+      this.fcmReady = true;
+      return;
+    }
+
+    try {
+      const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+      let serviceAccount: admin.ServiceAccount | null = null;
+
+      if (rawJson) {
+        const parsed = JSON.parse(rawJson);
+        if (parsed.private_key && typeof parsed.private_key === 'string') {
+          parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+        }
+        serviceAccount = parsed as admin.ServiceAccount;
+      } else {
+        const projectId = process.env.FIREBASE_PROJECT_ID?.trim();
+        const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+        const privateKey = process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n').trim();
+        if (projectId && clientEmail && privateKey) {
+          serviceAccount = { projectId, clientEmail, privateKey };
+        }
+      }
+
+      if (!serviceAccount) {
+        if (!this.fcmWarned) {
+          this.fcmWarned = true;
+          this.logger.warn('[FCM] Not configured yet (set FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_PROJECT_ID/CLIENT_EMAIL/PRIVATE_KEY on Render). Closed-app pushes are skipped until then.');
+        }
+        return;
+      }
+
+      admin.initializeApp({
+        credential: admin.credential.cert(serviceAccount),
+      });
+      this.fcmReady = true;
+      this.logger.log('[FCM] Firebase Admin initialized for background push notifications');
+    } catch (err: any) {
+      this.logger.error(`[FCM] Failed to initialize Firebase Admin: ${err?.message}`);
+    }
+  }
+
+  private async ensureDeviceTokenTable() {
+    if (this.tokenTableReady) return;
+    await this.prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS "device_tokens" (
+        "token" TEXT PRIMARY KEY,
+        "userId" TEXT NOT NULL,
+        "platform" TEXT NOT NULL DEFAULT 'ANDROID',
+        "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await this.prisma.$executeRawUnsafe(`
+      CREATE INDEX IF NOT EXISTS "device_tokens_userId_idx" ON "device_tokens" ("userId")
+    `);
+    this.tokenTableReady = true;
+  }
+
+  async registerDeviceToken(userId: string, token: string, platform = 'ANDROID') {
+    const cleanToken = (token || '').trim();
+    if (!cleanToken || cleanToken.length < 20) {
+      return { ok: false, message: 'Invalid device token' };
+    }
+    const cleanPlatform = (platform || 'ANDROID').toUpperCase().slice(0, 20);
+    await this.ensureDeviceTokenTable();
+    // Moving a token to the newly signed-in user ensures switched accounts never leak alerts
+    await this.prisma.$executeRawUnsafe(
+      `INSERT INTO "device_tokens" ("token", "userId", "platform", "updatedAt")
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT ("token") DO UPDATE SET
+         "userId" = EXCLUDED."userId",
+         "platform" = EXCLUDED."platform",
+         "updatedAt" = NOW()`,
+      cleanToken,
+      userId,
+      cleanPlatform,
+    );
+    return { ok: true };
+  }
+
+  async unregisterDeviceToken(userId: string, token: string) {
+    const cleanToken = (token || '').trim();
+    if (!cleanToken) return { ok: true };
+    await this.ensureDeviceTokenTable();
+    await this.prisma.$executeRawUnsafe(
+      `DELETE FROM "device_tokens" WHERE "token" = $1 AND "userId" = $2`,
+      cleanToken,
+      userId,
+    );
+    return { ok: true };
+  }
+
+  private stringifyData(input: any): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (!input || typeof input !== 'object') return out;
+    for (const [k, v] of Object.entries(input)) {
+      if (v === null || v === undefined) continue;
+      out[k] = typeof v === 'string' ? v : JSON.stringify(v);
+    }
+    return out;
+  }
+
+  private async sendPushToUser(
+    userId: string,
+    payload: { id: string; type: string; title: string; body: string; data?: any },
+  ) {
+    if (!this.fcmReady) {
+      this.initFirebaseAdmin();
+      if (!this.fcmReady) return;
+    }
+
+    await this.ensureDeviceTokenTable();
+    const rows: Array<{ token: string }> = await this.prisma.$queryRawUnsafe(
+      `SELECT "token" FROM "device_tokens" WHERE "userId" = $1`,
+      userId,
+    );
+    if (!rows.length) return;
+
+    const tokens = rows.map((r) => r.token).filter(Boolean);
+    if (!tokens.length) return;
+
+    const dataMap: Record<string, string> = {
+      ...this.stringifyData(payload.data),
+      id: payload.id,
+      type: payload.type,
+      title: payload.title,
+      body: payload.body,
+    };
+
+    const res = await admin.messaging().sendEachForMulticast({
+      tokens,
+      notification: {
+        title: payload.title,
+        body: payload.body,
+      },
+      data: dataMap,
+      android: {
+        priority: 'high',
+        notification: {
+          channelId: 'tareva_alerts',
+          sound: 'default',
+          defaultVibrateTimings: true,
+        },
+      },
+    });
+
+    // Prune dead / uninstalled tokens so future sends stay fast and clean
+    const staleTokens: string[] = [];
+    res.responses.forEach((r, idx) => {
+      if (!r.success) {
+        const code = r.error?.code || '';
+        if (
+          code === 'messaging/registration-token-not-registered' ||
+          code === 'messaging/invalid-registration-token'
+        ) {
+          staleTokens.push(tokens[idx]);
+        } else {
+          this.logger.warn(`[FCM] Push failed for user ${userId}: ${code} ${r.error?.message || ''}`);
+        }
+      }
+    });
+
+    if (staleTokens.length > 0) {
+      await Promise.allSettled(
+        staleTokens.map((t) =>
+          this.prisma.$executeRawUnsafe(`DELETE FROM "device_tokens" WHERE "token" = $1`, t),
+        ),
+      );
+    }
   }
 
   setSocketServer(server: any) { this.socketServer = server; }
@@ -69,6 +246,17 @@ export class NotificationsService {
         createdAt: notification.createdAt,
       });
     }
+
+    // Fire-and-forget FCM push so closed/swiped-away/rebooted Android phones wake up immediately
+    void this.sendPushToUser(params.userId, {
+      id:    notification.id,
+      type:  String(notification.type),
+      title: notification.title,
+      body:  notification.body,
+      data:  notification.data,
+    }).catch((err: any) => {
+      this.logger.warn(`[FCM] sendPushToUser error: ${err?.message}`);
+    });
 
     if (params.sendEmail && params.emailHtml) {
       await this.sendEmail(params.userId, params.emailSubject || params.title, params.emailHtml);
