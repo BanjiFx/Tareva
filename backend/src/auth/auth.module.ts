@@ -164,6 +164,22 @@ export class SetTransactionPinDto {
   pin: string;
 }
 
+export class AppPinDto {
+  @IsString()
+  @Matches(/^\d{6}$/, { message: 'App PIN must be exactly 6 digits' })
+  pin: string;
+}
+
+export class ResetAppPinDto {
+  @IsString()
+  @MinLength(4, { message: 'Enter the code sent to your email' })
+  otp: string;
+
+  @IsString()
+  @Matches(/^\d{6}$/, { message: 'App PIN must be exactly 6 digits' })
+  newPin: string;
+}
+
 export class VerifyEmailDto {
   @IsString()
   token: string;
@@ -1212,6 +1228,92 @@ export class AuthService {
 
     return { message: 'Transaction PIN changed successfully' };
   }
+
+  // ── Database-backed 6-digit App Unlock PIN (uses existing User.pinHash column) ──
+  async getAppPinStatus(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { pinHash: true },
+    });
+    return { hasAppPin: Boolean(user?.pinHash) };
+  }
+
+  async setAppPin(userId: string, dto: AppPinDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { pinHash: true },
+    });
+    if (!user) throw new NotFoundException('User not found');
+    if (user.pinHash) {
+      throw new BadRequestException('App PIN is already set. Use Forgot PIN to reset it.');
+    }
+    const bcrypt = await import('bcrypt');
+    const hash = await bcrypt.hash(dto.pin, 10);
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { pinHash: hash },
+    });
+    return { message: '6-digit app PIN saved', hasAppPin: true };
+  }
+
+  async verifyAppPin(userId: string, dto: AppPinDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { pinHash: true },
+    });
+    if (!user?.pinHash) throw new BadRequestException('No app PIN set yet');
+    const bcrypt = await import('bcrypt');
+    const valid = await bcrypt.compare(dto.pin, user.pinHash);
+    if (!valid) throw new UnauthorizedException('Incorrect app PIN');
+    return { valid: true };
+  }
+
+  async sendAppPinResetOtp(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true, firstName: true },
+    });
+    if (!user) throw new NotFoundException('User not found');
+
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+    await this.prisma.verificationToken.create({
+      data: { userId, token: code, type: 'app_pin_reset_otp', expiresAt },
+    });
+
+    await this.mailService.sendPinChangeOtp(user.email, user.firstName, code);
+
+    const [local, domain] = user.email.split('@');
+    const maskedEmail = local.length <= 2
+      ? `${local[0] || '*'}*@${domain}`
+      : `${local.slice(0, 2)}${'*'.repeat(Math.min(5, local.length - 2))}@${domain}`;
+
+    return { message: 'Reset code sent to your email', maskedEmail };
+  }
+
+  async resetAppPinWithOtp(userId: string, dto: ResetAppPinDto) {
+    const record = await this.prisma.verificationToken.findFirst({
+      where: { userId, type: 'app_pin_reset_otp', token: dto.otp.trim() },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!record) throw new BadRequestException('Invalid or incorrect code');
+    if (record.usedAt) throw new BadRequestException('This code has already been used');
+    if (record.expiresAt < new Date()) throw new BadRequestException('This code has expired — request a new one');
+
+    const bcrypt = await import('bcrypt');
+    const hash = await bcrypt.hash(dto.newPin, 10);
+
+    await this.prisma.executeTransaction(async (tx) => {
+      await tx.user.update({
+        where: { id: userId },
+        data: { pinHash: hash },
+      });
+      await tx.verificationToken.update({ where: { id: record.id }, data: { usedAt: new Date() } });
+    });
+
+    return { message: 'App PIN reset successfully', hasAppPin: true };
+  }
 }
 
 // ── Auth Controller ───────────────────────────────────────────
@@ -1444,6 +1546,54 @@ export class AuthController {
   @ApiOperation({ summary: 'Set or update transaction PIN' })
   setTransactionPin(@Req() req: any, @Body() dto: SetTransactionPinDto) {
     return this.authService.setTransactionPin(req.user.id, dto);
+  }
+
+  @Get('app-pin/status')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Check whether user has a 6-digit app unlock PIN set in DB' })
+  getAppPinStatus(@Req() req: any) {
+    return this.authService.getAppPinStatus(req.user.id);
+  }
+
+  @Post('app-pin/set')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ long: { ttl: 60000, limit: 10 } })
+  @ApiOperation({ summary: 'Set initial 6-digit app unlock PIN in DB' })
+  setAppPin(@Req() req: any, @Body() dto: AppPinDto) {
+    return this.authService.setAppPin(req.user.id, dto);
+  }
+
+  @Post('app-pin/verify')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ long: { ttl: 60000, limit: 10 } })
+  @ApiOperation({ summary: 'Verify 6-digit app unlock PIN against DB' })
+  verifyAppPin(@Req() req: any, @Body() dto: AppPinDto) {
+    return this.authService.verifyAppPin(req.user.id, dto);
+  }
+
+  @Post('app-pin/forgot-otp')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ long: { ttl: 60000, limit: 5 } })
+  @ApiOperation({ summary: 'Send email OTP to reset forgotten 6-digit app unlock PIN' })
+  sendAppPinResetOtp(@Req() req: any) {
+    return this.authService.sendAppPinResetOtp(req.user.id);
+  }
+
+  @Post('app-pin/reset')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ long: { ttl: 60000, limit: 10 } })
+  @ApiOperation({ summary: 'Reset 6-digit app unlock PIN using email OTP' })
+  resetAppPin(@Req() req: any, @Body() dto: ResetAppPinDto) {
+    return this.authService.resetAppPinWithOtp(req.user.id, dto);
   }
 
   @Get('me')
