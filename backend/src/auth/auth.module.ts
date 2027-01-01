@@ -52,7 +52,7 @@
 import {
   Module, Controller, Post, Get, Body, Req, Res,
   UseGuards, HttpCode, HttpStatus, HttpException, UnauthorizedException,
-  BadRequestException, ConflictException, Injectable,
+  BadRequestException, ConflictException, ForbiddenException, Injectable,
   NotFoundException, ServiceUnavailableException,
 } from '@nestjs/common';
 import { JwtModule, JwtService } from '@nestjs/jwt';
@@ -437,6 +437,12 @@ export class AuthService {
     if (!user || !user.passwordHash) {
       await logAttempt(false, 'USER_NOT_FOUND');
       throw new UnauthorizedException('Invalid email or password');
+    }
+
+    const activeLock = await this.getActiveAccountPinLock(user.id);
+    if (activeLock) {
+      await logAttempt(false, 'ACCOUNT_PIN_LOCKED');
+      throw new ForbiddenException(this.formatLockMessage(activeLock));
     }
 
     const passwordValid = await argon2.verify(user.passwordHash, dto.password);
@@ -1229,16 +1235,73 @@ export class AuthService {
     return { message: 'Transaction PIN changed successfully' };
   }
 
-  // ── Database-backed 6-digit App Unlock PIN (uses existing User.pinHash column) ──
+  // ── Database-backed 6-digit App Unlock PIN + 5-attempt / 5-hour Lockout ──
+  private readonly MAX_PIN_ATTEMPTS = 5;
+  private readonly PIN_LOCK_MS = 5 * 60 * 60 * 1000; // 5 hours
+
+  private formatLockMessage(lockedUntil: Date): string {
+    const msLeft = Math.max(0, lockedUntil.getTime() - Date.now());
+    const minsTotal = Math.ceil(msLeft / 60000);
+    const hrs = Math.floor(minsTotal / 60);
+    const mins = minsTotal % 60;
+    const label = hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+    return `Account locked for security after 5 incorrect PIN attempts. Try again in ${label}.`;
+  }
+
+  private async getActiveAccountPinLock(userId: string): Promise<Date | null> {
+    const lock = await this.prisma.verificationToken.findFirst({
+      where: {
+        userId,
+        type: 'account_pin_lock',
+        usedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { expiresAt: 'desc' },
+    });
+    return lock?.expiresAt ?? null;
+  }
+
+  private async assertAccountNotPinLocked(userId: string): Promise<void> {
+    const lockedUntil = await this.getActiveAccountPinLock(userId);
+    if (lockedUntil) {
+      throw new ForbiddenException(this.formatLockMessage(lockedUntil));
+    }
+  }
+
+  private async getAppPinFailCount(userId: string): Promise<number> {
+    return this.prisma.verificationToken.count({
+      where: {
+        userId,
+        type: 'app_pin_fail',
+        usedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+    });
+  }
+
+  private async clearAppPinFailures(userId: string): Promise<void> {
+    await this.prisma.verificationToken.updateMany({
+      where: { userId, type: 'app_pin_fail', usedAt: null },
+      data: { usedAt: new Date() },
+    });
+  }
+
   async getAppPinStatus(userId: string) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { pinHash: true },
     });
-    return { hasAppPin: Boolean(user?.pinHash) };
+    const lockedUntil = await this.getActiveAccountPinLock(userId);
+    const fails = lockedUntil ? this.MAX_PIN_ATTEMPTS : await this.getAppPinFailCount(userId);
+    return {
+      hasAppPin: Boolean(user?.pinHash),
+      lockedUntil: lockedUntil ? lockedUntil.toISOString() : null,
+      remainingAttempts: Math.max(0, this.MAX_PIN_ATTEMPTS - fails),
+    };
   }
 
   async setAppPin(userId: string, dto: AppPinDto) {
+    await this.assertAccountNotPinLocked(userId);
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { pinHash: true },
@@ -1257,6 +1320,7 @@ export class AuthService {
   }
 
   async verifyAppPin(userId: string, dto: AppPinDto) {
+    await this.assertAccountNotPinLocked(userId);
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { pinHash: true },
@@ -1264,11 +1328,38 @@ export class AuthService {
     if (!user?.pinHash) throw new BadRequestException('No app PIN set yet');
     const bcrypt = await import('bcrypt');
     const valid = await bcrypt.compare(dto.pin, user.pinHash);
-    if (!valid) throw new UnauthorizedException('Incorrect app PIN');
+    if (!valid) {
+      await this.prisma.verificationToken.create({
+        data: {
+          userId,
+          token: randomBytes(8).toString('hex'),
+          type: 'app_pin_fail',
+          expiresAt: new Date(Date.now() + this.PIN_LOCK_MS),
+        },
+      });
+      const fails = await this.getAppPinFailCount(userId);
+      if (fails >= this.MAX_PIN_ATTEMPTS) {
+        const lockedUntil = new Date(Date.now() + this.PIN_LOCK_MS);
+        await this.prisma.verificationToken.create({
+          data: {
+            userId,
+            token: randomBytes(12).toString('hex'),
+            type: 'account_pin_lock',
+            expiresAt: lockedUntil,
+          },
+        });
+        await this.clearAppPinFailures(userId);
+        throw new ForbiddenException(this.formatLockMessage(lockedUntil));
+      }
+      const left = this.MAX_PIN_ATTEMPTS - fails;
+      throw new UnauthorizedException(`Incorrect app PIN. ${left} attempt${left === 1 ? '' : 's'} left before 5-hour lock.`);
+    }
+    await this.clearAppPinFailures(userId);
     return { valid: true };
   }
 
   async sendAppPinResetOtp(userId: string) {
+    await this.assertAccountNotPinLocked(userId);
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { email: true, firstName: true },
@@ -1293,6 +1384,7 @@ export class AuthService {
   }
 
   async resetAppPinWithOtp(userId: string, dto: ResetAppPinDto) {
+    await this.assertAccountNotPinLocked(userId);
     const record = await this.prisma.verificationToken.findFirst({
       where: { userId, type: 'app_pin_reset_otp', token: dto.otp.trim() },
       orderBy: { createdAt: 'desc' },
@@ -1311,6 +1403,7 @@ export class AuthService {
       });
       await tx.verificationToken.update({ where: { id: record.id }, data: { usedAt: new Date() } });
     });
+    await this.clearAppPinFailures(userId);
 
     return { message: 'App PIN reset successfully', hasAppPin: true };
   }
